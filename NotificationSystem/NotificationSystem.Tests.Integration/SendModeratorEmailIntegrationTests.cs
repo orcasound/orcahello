@@ -163,14 +163,13 @@ namespace NotificationSystem.Tests.Integration
             }
         }
 
-            // Verifies that duplicate detections are suppressed without dropping distinct minutes or locations.
+            // Verifies that duplicate detections are suppressed without dropping distinct times or locations.
             [Theory]
             [InlineData(0, "MaST Center", 1)]
-            [InlineData(45, "MaST Center", 1)]
-            [InlineData(60, "MaST Center", 2)]
+            [InlineData(45, "MaST Center", 2)]
             [InlineData(86400, "MaST Center", 2)]
             [InlineData(0, "Bush Point", 2)]
-            public async Task ProcessDocumentsAsync_DeduplicatesByMinuteAndLocation(
+            public async Task ProcessDocumentsAsync_DeduplicatesByTimeAndLocation(
                 int secondsLater, string secondLocation, int expectedNotifications)
             {
                 string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");

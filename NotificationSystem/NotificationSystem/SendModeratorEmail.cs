@@ -62,9 +62,9 @@ namespace NotificationSystem
 
                 DateTime documentTimeStamp = document.GetProperty("timestamp").GetDateTimeOffset().UtcDateTime;
                 string location = document.GetProperty("location").GetProperty("name").GetString();
-                string minute = documentTimeStamp.ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture);
+                string timeStamp = documentTimeStamp.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
                 string locationKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(location ?? string.Empty)));
-                string notificationKey = $"{minute}-{locationKey}";
+                string notificationKey = $"{timeStamp}-{locationKey}";
 
                 if (!notifiedMinutes.Add(notificationKey))
                 {
