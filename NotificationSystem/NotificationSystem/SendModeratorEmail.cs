@@ -30,7 +30,7 @@ namespace NotificationSystem
         }
 
         /// <summary>
-        /// Sends moderator notifications once per detection minute and location.
+        /// Sends moderator notifications once per detection time and location.
         /// </summary>
         public async Task ProcessDocumentsAsync(
             TableClient tableClient,
