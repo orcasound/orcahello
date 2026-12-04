@@ -271,8 +271,9 @@ namespace NotificationSystem.Tests.Integration
                             function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients));
                     }
 
-                    tableClientMock.Verify(x => x.DeleteEntityAsync(
-                        It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ETag>(), default),
+                    tableClientMock.Verify(x => x.UpdateEntityAsync(
+                        It.Is<TableEntity>(entity => entity.GetString("State") == "Retryable"),
+                        It.IsAny<ETag>(), TableUpdateMode.Replace, default),
                         reviewed ? Times.Never : Times.Once);
                     emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
                         .Returns(Task.CompletedTask);
@@ -425,7 +426,7 @@ namespace NotificationSystem.Tests.Integration
                         .ThrowsAsync(new InvalidOperationException("Delivery failed."))
                         .Returns(Task.CompletedTask);
                     var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
-                    var table = CreateTableClientMock(cleanupFailures: 1);
+                    var table = CreateTableClientMock(retryableStateFailures: 1);
                     var input = new[] { JsonSerializer.SerializeToElement(new
                     {
                         timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
@@ -569,7 +570,7 @@ namespace NotificationSystem.Tests.Integration
                     email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
                         .ThrowsAsync(new InvalidOperationException("Delivery failed."));
                     var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
-                    var table = CreateTableClientMock(permanentCleanupFailures: 1);
+                    var table = CreateTableClientMock(permanentRetryableStateFailures: 1);
                     var input = new[]
                     {
                         JsonSerializer.SerializeToElement(new
@@ -630,13 +631,52 @@ namespace NotificationSystem.Tests.Integration
                 }
             }
 
+            // A conflict after a committed claim insert belongs to the same sending invocation.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RecoversClaimAfterInsertResponseIsLost()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(loseFirstAddResponse: true);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    await function.ProcessDocumentsAsync(
+                        table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") });
+
+                    var claim = Assert.IsType<TableEntity>(
+                        Mock.Get(table.Object).Invocations.First(x => x.Method.Name == "AddEntityAsync").Arguments[0]);
+                    var current = (await table.Object.GetEntityAsync<TableEntity>(
+                        claim.PartitionKey, claim.RowKey)).Value;
+                    Assert.Equal("Sent", current.GetString("State"));
+                    Assert.Equal(claim.GetString("Owner"), current.GetString("Owner"));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
             // Simulates persisted notification records without contacting Azure Table Storage.
             private static Mock<TableClient> CreateTableClientMock(
-                int cleanupFailures = 0,
+                int retryableStateFailures = 0,
                 int markSentFailures = 0,
-                int permanentCleanupFailures = 0,
+                int permanentRetryableStateFailures = 0,
                 string? abandonedEmail = null,
-                bool loseOwnershipOnMarkSent = false)
+                bool loseOwnershipOnMarkSent = false,
+                bool loseFirstAddResponse = false)
             {
                 var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
@@ -671,6 +711,15 @@ namespace NotificationSystem.Tests.Integration
                             notifications.TryAdd(entity.RowKey, abandoned);
                             abandonedClaimSeeded = true;
                         }
+                        if (loseFirstAddResponse)
+                        {
+                            var committed = Copy(entity);
+                            committed.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                            notifications.TryAdd(entity.RowKey, committed);
+                            entity.ETag = committed.ETag;
+                            loseFirstAddResponse = false;
+                            throw new RequestFailedException(409, "Conflict after committed insert");
+                        }
                         var stored = Copy(entity);
                         stored.ETag = new ETag($"\"{Guid.NewGuid()}\"");
                         if (!notifications.TryAdd(entity.RowKey, stored))
@@ -680,28 +729,6 @@ namespace NotificationSystem.Tests.Integration
                         entity.ETag = stored.ETag;
                         return Mock.Of<Response>();
                     });
-                tableClientMock.Setup(x => x.DeleteEntityAsync(
-                    "ModeratorNotification", It.IsAny<string>(), It.IsAny<ETag>(), default))
-                    .Callback<string, string, ETag, CancellationToken>((partitionKey, rowKey, etag, token) =>
-                    {
-                        if (cleanupFailures-- > 0)
-                        {
-                            throw new RequestFailedException(503, "Storage unavailable");
-                        }
-                        if (permanentCleanupFailures-- > 0)
-                        {
-                            throw new RequestFailedException(403, "Forbidden");
-                        }
-                        if (notifications.TryGetValue(rowKey, out var current) && current.ETag == etag)
-                        {
-                            notifications.TryRemove(rowKey, out _);
-                        }
-                        else
-                        {
-                            throw new RequestFailedException(412, "Precondition failed");
-                        }
-                    })
-                    .ReturnsAsync(Mock.Of<Response>());
                 tableClientMock.Setup(x => x.GetEntityAsync<TableEntity>(
                     It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), default))
                     .ReturnsAsync((string partitionKey, string rowKey, IEnumerable<string> select, CancellationToken token) =>
@@ -716,7 +743,15 @@ namespace NotificationSystem.Tests.Integration
                     It.IsAny<TableEntity>(), It.IsAny<ETag>(), TableUpdateMode.Replace, default))
                     .ReturnsAsync((TableEntity entity, ETag etag, TableUpdateMode mode, CancellationToken token) =>
                     {
-                        if (markSentFailures-- > 0)
+                        if (entity.GetString("State") == "Retryable" && retryableStateFailures-- > 0)
+                        {
+                            throw new RequestFailedException(503, "Storage unavailable");
+                        }
+                        if (entity.GetString("State") == "Retryable" && permanentRetryableStateFailures-- > 0)
+                        {
+                            throw new RequestFailedException(403, "Forbidden");
+                        }
+                        if (entity.GetString("State") == "Sent" && markSentFailures-- > 0)
                         {
                             throw new RequestFailedException(503, "Storage unavailable");
                         }

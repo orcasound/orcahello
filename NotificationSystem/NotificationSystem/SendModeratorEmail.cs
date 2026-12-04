@@ -107,7 +107,7 @@ namespace NotificationSystem
                         catch (Exception deliveryError)
                         {
                             _logger.LogError(deliveryError, "Moderator email delivery failed; releasing notification claim");
-                            await ReleaseClaimAsync(tableClient, notification, deliveryError);
+                            await MarkRetryableAsync(tableClient, notification, deliveryError);
                             throw;
                         }
                         notification["State"] = "Sent";
@@ -124,7 +124,7 @@ namespace NotificationSystem
         }
 
         /// <summary>
-        /// Claims a notification or quarantines an expired claim without resending an uncertain email.
+        /// Claims a notification, retries known failed deliveries, and quarantines expired uncertain claims.
         /// </summary>
         private async Task<bool> TryClaimAsync(TableClient tableClient, TableEntity notification)
         {
@@ -144,6 +144,12 @@ namespace NotificationSystem
                     {
                         var existing = await tableClient.GetEntityAsync<TableEntity>(notification.PartitionKey, notification.RowKey);
                         string state = existing.Value.GetString("State");
+                        if (state == "Pending" &&
+                            existing.Value.GetString("Owner") == notification.GetString("Owner"))
+                        {
+                            notification.ETag = existing.Value.ETag;
+                            return true;
+                        }
                         if (state == "Sent")
                         {
                             return false;
@@ -154,6 +160,39 @@ namespace NotificationSystem
                                 "Moderator notification claim {RowKey} is quarantined; reconcile delivery before resetting it.",
                                 notification.RowKey);
                             return false;
+                        }
+                        if (state == "Retryable")
+                        {
+                            existing.Value["State"] = "Pending";
+                            existing.Value["Owner"] = notification.GetString("Owner");
+                            existing.Value["LeaseUntil"] = notification["LeaseUntil"];
+                            try
+                            {
+                                await tableClient.UpdateEntityAsync(
+                                    existing.Value, existing.Value.ETag, TableUpdateMode.Replace);
+                                var acquired = await tableClient.GetEntityAsync<TableEntity>(
+                                    notification.PartitionKey, notification.RowKey);
+                                if (acquired.Value.GetString("State") == "Pending" &&
+                                    acquired.Value.GetString("Owner") == notification.GetString("Owner"))
+                                {
+                                    notification.ETag = acquired.Value.ETag;
+                                    return true;
+                                }
+                            }
+                            catch (RequestFailedException updateError) when (
+                                updateError.Status == 412 || TableStorageErrors.IsTransient(updateError))
+                            {
+                                if (attempt + 1 == StorageRetryAttempts &&
+                                    TableStorageErrors.IsTransient(updateError))
+                                {
+                                    throw;
+                                }
+                                if (TableStorageErrors.IsTransient(updateError))
+                                {
+                                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
+                                }
+                            }
+                            continue;
                         }
                         if (state == "Pending" && !IsLeaseExpired(existing.Value))
                         {
@@ -211,9 +250,9 @@ namespace NotificationSystem
             leaseUntil <= DateTimeOffset.UtcNow;
 
         /// <summary>
-        /// Retries transient cleanup failures without replacing the original delivery exception.
+        /// Persists a failed delivery as retryable without replacing the original exception.
         /// </summary>
-        private async Task ReleaseClaimAsync(TableClient tableClient, TableEntity notification, Exception deliveryError)
+        private async Task MarkRetryableAsync(TableClient tableClient, TableEntity notification, Exception deliveryError)
         {
             for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
@@ -224,27 +263,50 @@ namespace NotificationSystem
                     {
                         return;
                     }
-                    await tableClient.DeleteEntityAsync(notification.PartitionKey, notification.RowKey, current.Value.ETag);
+                    if (current.Value.GetString("State") != "Pending")
+                    {
+                        return;
+                    }
+                    current.Value["State"] = "Retryable";
+                    current.Value.Remove("LeaseUntil");
+                    await tableClient.UpdateEntityAsync(
+                        current.Value, current.Value.ETag, TableUpdateMode.Replace);
                     return;
                 }
-                catch (RequestFailedException ex) when (ex.Status == 404 || ex.Status == 412)
+                catch (RequestFailedException ex) when (ex.Status == 404)
                 {
                     return;
+                }
+                catch (RequestFailedException cleanupError) when (
+                    cleanupError.Status == 412 && attempt + 1 < StorageRetryAttempts)
+                {
+                    continue;
+                }
+                catch (RequestFailedException cleanupError) when (cleanupError.Status == 412)
+                {
+                    _logger.LogError(cleanupError, "Could not mark moderator delivery retryable after delivery error: {DeliveryError}", deliveryError.Message);
+                    return;
+                }
+                catch (RequestFailedException cleanupError) when (
+                    TableStorageErrors.IsTransient(cleanupError) && attempt + 1 < StorageRetryAttempts)
+                {
+                    _logger.LogWarning(cleanupError, "Transient failure marking moderator delivery retryable after delivery error: {DeliveryError}", deliveryError.Message);
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
                 }
                 catch (RequestFailedException cleanupError) when (TableStorageErrors.IsTransient(cleanupError))
                 {
-                    _logger.LogError(cleanupError, "Failed to release notification claim after delivery error: {DeliveryError}", deliveryError.Message);
-                    if (attempt + 1 == StorageRetryAttempts)
-                    {
-                        _logger.LogError("Exhausted retries releasing notification claim; it will be quarantined after its lease expires.");
-                        return;
-                    }
-                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
+                    _logger.LogError(cleanupError, "Failed to mark moderator delivery retryable after delivery error: {DeliveryError}", deliveryError.Message);
+                    _logger.LogError("If the retryable state was not persisted, the pending claim will be quarantined after its lease expires.");
+                    return;
                 }
                 catch (RequestFailedException cleanupError)
                 {
-                    _logger.LogError(cleanupError, "Permanent failure releasing notification claim after delivery error: {DeliveryError}", deliveryError.Message);
+                    _logger.LogError(cleanupError, "Permanent failure marking moderator delivery retryable after delivery error: {DeliveryError}", deliveryError.Message);
                     return;
+                }
+                if (attempt + 1 < StorageRetryAttempts)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
                 }
             }
         }
