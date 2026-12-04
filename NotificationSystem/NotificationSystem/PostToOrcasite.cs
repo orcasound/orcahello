@@ -148,6 +148,10 @@ namespace NotificationSystem
                 {
                     marker["LatestVersion"] = version;
                 }
+                else if (previous?.TryGetValue("LatestVersion", out var latestVersionValue) == true)
+                {
+                    marker["LatestVersion"] = latestVersionValue;
+                }
                 await SaveMarkerAsync(tableClient, marker);
                 return true;
             }

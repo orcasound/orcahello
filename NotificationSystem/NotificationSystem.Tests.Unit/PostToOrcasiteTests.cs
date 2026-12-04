@@ -144,6 +144,30 @@ namespace NotificationSystem.Tests.Unit
             Assert.Equal("Latest", handler.Posts[1]["description"]!.GetValue<string>());
         }
 
+        // A snapshot without Cosmos versioning must not erase the newest known version.
+        [Fact]
+        public async Task PostToOrcasite_PreservesKnownVersionForUnversionedSnapshot()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var table = OrcasiteTestHelper.CreateTableClient();
+            var versioned = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            versioned["_ts"] = 300;
+            var unversioned = (JsonObject)versioned.DeepClone();
+            unversioned.Remove("_ts");
+            unversioned["comments"] = "Unversioned";
+            var stale = versioned.DeepClone();
+            stale["_ts"] = 200;
+            stale["comments"] = "Stale";
+
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(versioned) }, table));
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(unversioned) }, table));
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(stale) }, table));
+
+            Assert.Equal(2, handler.Posts.Count);
+            Assert.Equal("Unversioned", handler.Posts[1]["description"]!.GetValue<string>());
+        }
+
         // Cosmos versions from different documents cannot suppress a later moderator update.
         [Fact]
         public async Task PostToOrcasite_TracksVersionsPerDocument()

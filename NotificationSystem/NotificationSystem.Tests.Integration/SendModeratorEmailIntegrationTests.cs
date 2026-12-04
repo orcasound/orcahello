@@ -669,6 +669,40 @@ namespace NotificationSystem.Tests.Integration
                 }
             }
 
+            // An unresolved claim owned by another invocation must fail the batch for retry.
+            [Fact]
+            public async Task ProcessDocumentsAsync_UnresolvedForeignClaimFailsBatch()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(foreignPendingClaim: true);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(
+                            table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") })
+                            .WaitAsync(TimeSpan.FromSeconds(10)));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Never);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
             // Simulates persisted notification records without contacting Azure Table Storage.
             private static Mock<TableClient> CreateTableClientMock(
                 int retryableStateFailures = 0,
@@ -676,7 +710,8 @@ namespace NotificationSystem.Tests.Integration
                 int permanentRetryableStateFailures = 0,
                 string? abandonedEmail = null,
                 bool loseOwnershipOnMarkSent = false,
-                bool loseFirstAddResponse = false)
+                bool loseFirstAddResponse = false,
+                bool foreignPendingClaim = false)
             {
                 var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
@@ -710,6 +745,17 @@ namespace NotificationSystem.Tests.Integration
                             abandoned.ETag = new ETag($"\"{Guid.NewGuid()}\"");
                             notifications.TryAdd(entity.RowKey, abandoned);
                             abandonedClaimSeeded = true;
+                        }
+                        if (foreignPendingClaim)
+                        {
+                            var foreign = Copy(entity);
+                            foreign["State"] = "Pending";
+                            foreign["Owner"] = "foreign-owner";
+                            foreign["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(5);
+                            foreign.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                            notifications.TryAdd(entity.RowKey, foreign);
+                            foreignPendingClaim = false;
+                            throw new RequestFailedException(409, "Conflict");
                         }
                         if (loseFirstAddResponse)
                         {

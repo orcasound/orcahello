@@ -196,6 +196,11 @@ namespace NotificationSystem
                         }
                         if (state == "Pending" && !IsLeaseExpired(existing.Value))
                         {
+                            if (attempt + 1 == StorageRetryAttempts)
+                            {
+                                throw new InvalidOperationException(
+                                    $"Moderator notification claim {notification.RowKey} is owned by another invocation; retry the batch.");
+                            }
                             await Task.Delay(TimeSpan.FromSeconds(1));
                             continue;
                         }
