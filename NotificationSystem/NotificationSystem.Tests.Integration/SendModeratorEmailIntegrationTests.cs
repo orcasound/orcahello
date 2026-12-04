@@ -1,6 +1,7 @@
 using Amazon.SimpleEmail.Model;
 using Azure;
 using Azure.Data.Tables;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Moq;
 using NotificationSystem.Models;
@@ -220,9 +221,8 @@ namespace NotificationSystem.Tests.Integration
 
                     emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()),
                         Times.Exactly(expectedNotifications * recipients.Count));
-                    tableClientMock.Verify(x => x.UpsertEntityAsync(
-                        It.IsAny<TableEntity>(), It.IsAny<TableUpdateMode>(), default),
-                        Times.Exactly(expectedNotifications));
+                    tableClientMock.Verify(x => x.DeleteEntityAsync(
+                        It.IsAny<string>(), It.IsAny<string>(), default, default), Times.Never);
                 }
                 finally
                 {
@@ -234,7 +234,7 @@ namespace NotificationSystem.Tests.Integration
             [Theory]
             [InlineData(true)]
             [InlineData(false)]
-            public async Task ProcessDocumentsAsync_DoesNotRecordUnsentNotifications(bool reviewed)
+            public async Task ProcessDocumentsAsync_DoesNotSuppressUnsentNotifications(bool reviewed)
             {
                 string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
                 Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
@@ -270,8 +270,9 @@ namespace NotificationSystem.Tests.Integration
                             function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients));
                     }
 
-                    tableClientMock.Verify(x => x.UpsertEntityAsync(
-                        It.IsAny<TableEntity>(), It.IsAny<TableUpdateMode>(), default), Times.Never);
+                    tableClientMock.Verify(x => x.DeleteEntityAsync(
+                        It.IsAny<string>(), It.IsAny<string>(), default, default),
+                        reviewed ? Times.Never : Times.Once);
                     emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
                         .Returns(Task.CompletedTask);
                     input[0] = JsonSerializer.SerializeToElement(new
@@ -283,10 +284,108 @@ namespace NotificationSystem.Tests.Integration
 
                     await function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
 
-                    tableClientMock.Verify(x => x.UpsertEntityAsync(
-                        It.IsAny<TableEntity>(), It.IsAny<TableUpdateMode>(), default), Times.Once);
                     emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()),
                         Times.Exactly(reviewed ? 1 : 2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Overlapping invocations must not both send the same notification.
+            [Fact]
+            public async Task ProcessDocumentsAsync_SuppressesConcurrentDuplicates()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                try
+                {
+                    var emailServiceMock = new Mock<IEmailService>();
+                    emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .Returns(() =>
+                        {
+                            sending.TrySetResult();
+                            return release.Task;
+                        });
+                    var logger = Mock.Of<ILogger<SendModeratorEmail>>();
+                    var tableClientMock = CreateTableClientMock();
+                    var input = new List<JsonElement>
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
+                    var first = new SendModeratorEmail(logger, emailServiceMock.Object);
+                    var second = new SendModeratorEmail(logger, emailServiceMock.Object);
+                    var firstSend = first.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+                    await sending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    try
+                    {
+                        await second.ProcessDocumentsAsync(tableClientMock.Object, input, recipients)
+                            .WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    finally
+                    {
+                        release.TrySetResult();
+                    }
+
+                    await firstSend;
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    release.TrySetResult();
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Retrying a failed recipient must not resend to a successful recipient.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RetriesOnlyFailedRecipients()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+
+                try
+                {
+                    var emailServiceMock = new Mock<IEmailService>();
+                    emailServiceMock.SetupSequence(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .Returns(Task.CompletedTask)
+                        .ThrowsAsync(new InvalidOperationException("Email delivery failed."))
+                        .Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), emailServiceMock.Object);
+                    var tableClientMock = CreateTableClientMock();
+                    var input = new List<JsonElement>
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    var recipients = new List<ModeratorEmailEntity>
+                    {
+                        new("first@example.com"), new("second@example.com")
+                    };
+
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients));
+                    await function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("first@example.com"))), Times.Once);
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("second@example.com"))), Times.Exactly(2));
                 }
                 finally
                 {
@@ -297,23 +396,22 @@ namespace NotificationSystem.Tests.Integration
             // Simulates persisted notification records without contacting Azure Table Storage.
             private static Mock<TableClient> CreateTableClientMock()
             {
-                var notifications = new Dictionary<string, TableEntity>();
+                var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
-                tableClientMock.Setup(x => x.GetEntityAsync<TableEntity>(
-                    "ModeratorNotification", It.IsAny<string>(), null, default))
-                    .ReturnsAsync((string partitionKey, string rowKey, IEnumerable<string> select, CancellationToken token) =>
+                tableClientMock.Setup(x => x.AddEntityAsync(It.IsAny<TableEntity>(), default))
+                    .ReturnsAsync((TableEntity entity, CancellationToken token) =>
                     {
-                        if (notifications.TryGetValue(rowKey, out var entity))
+                        if (!notifications.TryAdd(entity.RowKey, entity))
                         {
-                            return Response.FromValue(entity, Mock.Of<Response>());
+                            throw new RequestFailedException(409, "Conflict");
                         }
 
-                        throw new RequestFailedException(404, "Not Found");
+                        return Mock.Of<Response>();
                     });
-                tableClientMock.Setup(x => x.UpsertEntityAsync(
-                    It.IsAny<TableEntity>(), It.IsAny<TableUpdateMode>(), default))
-                    .Callback<TableEntity, TableUpdateMode, CancellationToken>((entity, mode, token) =>
-                        notifications[entity.RowKey] = entity)
+                tableClientMock.Setup(x => x.DeleteEntityAsync(
+                    "ModeratorNotification", It.IsAny<string>(), default, default))
+                    .Callback<string, string, ETag, CancellationToken>((partitionKey, rowKey, etag, token) =>
+                        notifications.TryRemove(rowKey, out _))
                     .ReturnsAsync(Mock.Of<Response>());
                 return tableClientMock;
             }

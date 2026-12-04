@@ -71,16 +71,6 @@ namespace NotificationSystem
                     continue;
                 }
 
-                try
-                {
-                    await tableClient.GetEntityAsync<TableEntity>("ModeratorNotification", notificationKey);
-                    continue;
-                }
-                catch (RequestFailedException ex) when (ex.Status == 404)
-                {
-                    // This minute and location have not been notified yet.
-                }
-
                 string comments = document.TryGetProperty("comments", out var commentsElement) &&
                     commentsElement.ValueKind == JsonValueKind.String
                     ? commentsElement.GetString()
@@ -93,12 +83,29 @@ namespace NotificationSystem
                 foreach (var emailEntity in recipients)
                 {
                     await timeConstraint;
-                    var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
-                        emailEntity.Email, emailSubject, body);
-                    await _emailService.SendEmailAsync(email);
-                }
+                    string recipientKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(emailEntity.Email)));
+                    var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}");
+                    try
+                    {
+                        await tableClient.AddEntityAsync(notification);
+                    }
+                    catch (RequestFailedException ex) when (ex.Status == 409)
+                    {
+                        continue;
+                    }
 
-                await tableClient.UpsertEntityAsync(new TableEntity("ModeratorNotification", notificationKey));
+                    try
+                    {
+                        var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
+                            emailEntity.Email, emailSubject, body);
+                        await _emailService.SendEmailAsync(email);
+                    }
+                    catch
+                    {
+                        await tableClient.DeleteEntityAsync(notification.PartitionKey, notification.RowKey);
+                        throw;
+                    }
+                }
             }
         }
 

@@ -63,7 +63,7 @@ In the moderators flow:
 - A change in the Cosmos DB metadata store triggers the SendModeratorEmail function
 - If there is a newly detected orca call that requires a moderator to validate, the function fetches the relevant email list
 - The function then calls AWS Simple Email Service to send emails to moderators
-- Notifications are sent once per UTC detection minute and location, regardless of which model reported the detection. Successful notifications are recorded in the existing `EmailList` table under the `ModeratorNotification` partition to suppress duplicates across batches.
+- Notifications are sent once per moderator, UTC detection minute, and location, regardless of which model reported the detection. Atomic claims in the existing `EmailList` table under the `ModeratorNotification` partition suppress duplicates across concurrent batches. Failed sends release their claims so they can be retried without resending to moderators who already received the notification. A process interruption after claiming but before delivery can leave that notification unsent.
 
 In the subscribers flow:
 
