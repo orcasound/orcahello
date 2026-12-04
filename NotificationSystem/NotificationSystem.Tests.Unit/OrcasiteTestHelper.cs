@@ -20,7 +20,8 @@ namespace NotificationSystem.Tests.Common
         public static TableClient CreateTableClient(
             IEnumerable<TableEntity>? initialEntities = null,
             int transientUpsertFailures = 0,
-            int permanentUpsertFailures = 0)
+            int permanentUpsertFailures = 0,
+            Action<TableEntity>? afterUpdate = null)
         {
             var entities = new Dictionary<(string, string), TableEntity>();
             var gate = new object();
@@ -79,6 +80,7 @@ namespace NotificationSystem.Tests.Common
                         var copy = Copy(entity);
                         copy.ETag = new ETag($"\"{Guid.NewGuid()}\"");
                         entities[key] = copy;
+                        afterUpdate?.Invoke(copy);
                         return Mock.Of<Response>();
                     }
                 });

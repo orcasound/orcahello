@@ -11,7 +11,9 @@ namespace NotificationSystem.Utilities
         // Use the stable hydrophone ID when available; older documents may only have a name.
         internal static string Create(JsonElement document)
         {
-            var timestamp = document.GetProperty("timestamp").GetDateTimeOffset().UtcDateTime;
+            var timestampElement = document.GetProperty("timestamp");
+            var timestamp = (timestampElement.TryGetDateTimeOffset(out var parsedTimestamp)
+                ? parsedTimestamp : DateTimeOffset.Parse(timestampElement.GetString())).UtcDateTime;
             var location = document.GetProperty("location");
             string id = location.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.String
                 ? idElement.GetString()
@@ -33,7 +35,7 @@ namespace NotificationSystem.Utilities
             if (document.ValueKind != JsonValueKind.Object ||
                 !document.TryGetProperty("timestamp", out var timestampElement) ||
                 timestampElement.ValueKind != JsonValueKind.String ||
-                !timestampElement.TryGetDateTimeOffset(out var timestamp) ||
+                !DateTimeOffset.TryParse(timestampElement.GetString(), out var timestamp) ||
                 !document.TryGetProperty("location", out var location) ||
                 location.ValueKind != JsonValueKind.Object)
             {

@@ -49,6 +49,10 @@ namespace NotificationSystem
 
             foreach (var document in input)
             {
+                if (!_helper.IsValidDetection(document))
+                {
+                    continue;
+                }
                 bool ok = await PostOnceAsync(tableClient, document);
                 if (!ok)
                 {
@@ -104,49 +108,45 @@ namespace NotificationSystem
                 bool hasVersion = document.TryGetProperty("_ts", out var versionElement) && versionElement.ValueKind == JsonValueKind.Number &&
                     versionElement.TryGetInt64(out _);
                 long version = hasVersion ? versionElement.GetInt64() : 0;
-                if (hasVersion && previous != null &&
-                    previous.TryGetValue("Version", out var previousVersionValue) &&
-                    previousVersionValue is long previousVersion &&
-                    version < previousVersion)
+                if (hasVersion && previous?.GetInt64("LatestVersion") is long latestVersion && version < latestVersion)
                 {
                     return true;
                 }
                 bool post = claim.GetBoolean("HasPost") != true || previous != null || reviewed;
                 string reviewedId = claim.GetString("ReviewedId");
                 bool preserveDescription = !reviewed && reviewedId != null && reviewedId != id;
-                OrcasitePostResult postResult = OrcasitePostResult.Succeeded;
                 if (post)
                 {
-                    postResult = await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId"),
+                    var postResult = await _helper.PostDetectionWithResultAsync(document.ToString(), claim.GetString("DetectionId"),
                         preserveDescription, claim.GetString("ReviewedComments"));
                     if (postResult == OrcasitePostResult.RetryableFailure)
                     {
                         return false;
                     }
-                }
-                if (post && postResult == OrcasitePostResult.Succeeded)
-                {
-                    claim["HasPost"] = true;
-                    if (reviewed)
+                    if (postResult == OrcasitePostResult.Succeeded)
                     {
-                        claim["ReviewedId"] = id;
-                        if (document.TryGetProperty("comments", out var comments) && comments.ValueKind == JsonValueKind.String)
-                            claim["ReviewedComments"] = comments.GetString();
-                        else
+                        claim["HasPost"] = true;
+                        if (reviewed)
+                        {
+                            claim["ReviewedId"] = id;
+                            if (document.TryGetProperty("comments", out var comments) && comments.ValueKind == JsonValueKind.String)
+                                claim["ReviewedComments"] = comments.GetString();
+                            else
+                                claim.Remove("ReviewedComments");
+                        }
+                        else if (reviewedId == id)
+                        {
+                            claim.Remove("ReviewedId");
                             claim.Remove("ReviewedComments");
+                        }
+                        await UpdateOwnedClaimAsync(tableClient, claim, owner);
                     }
-                    else if (reviewedId == id)
-                    {
-                        claim.Remove("ReviewedId");
-                        claim.Remove("ReviewedComments");
-                    }
-                    await UpdateOwnedClaimAsync(tableClient, claim, owner);
                 }
 
                 var marker = new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint };
                 if (hasVersion)
                 {
-                    marker["Version"] = version;
+                    marker["LatestVersion"] = version;
                 }
                 await SaveMarkerAsync(tableClient, marker);
                 return true;
@@ -169,7 +169,7 @@ namespace NotificationSystem
                 ["State"] = "Pending",
                 ["HasPost"] = false,
                 ["Owner"] = owner,
-                ["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration)
+                ["LeaseExpires"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration)
             };
             try
             {
@@ -191,7 +191,7 @@ namespace NotificationSystem
                 {
                     claim["State"] = "Pending";
                     claim["Owner"] = owner;
-                    claim["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration);
+                    claim["LeaseExpires"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration);
                     try
                     {
                         await tableClient.UpdateEntityAsync(claim, claim.ETag, TableUpdateMode.Replace);
@@ -220,7 +220,7 @@ namespace NotificationSystem
         /// Checks whether a claim has no lease or its lease has expired.
         /// </summary>
         private static bool IsLeaseExpired(TableEntity entity) =>
-            !entity.TryGetValue("LeaseUntil", out var value) ||
+            !entity.TryGetValue("LeaseExpires", out var value) ||
             value is not DateTimeOffset leaseUntil ||
             leaseUntil <= DateTimeOffset.UtcNow;
 
@@ -229,7 +229,7 @@ namespace NotificationSystem
         /// </summary>
         private static async Task UpdateOwnedClaimAsync(TableClient tableClient, TableEntity claim, string owner)
         {
-            claim["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration);
+            claim["LeaseExpires"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration);
             for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
                 try
@@ -260,7 +260,7 @@ namespace NotificationSystem
         private static async Task ReleaseClaimAsync(TableClient tableClient, TableEntity claim, string owner)
         {
             claim["State"] = "Ready";
-            claim.Remove("LeaseUntil");
+            claim.Remove("LeaseExpires");
             for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
                 try

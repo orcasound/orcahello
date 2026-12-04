@@ -51,6 +51,20 @@ namespace NotificationSystem.Tests.Unit
             Assert.Equal(1, container.MockHttp.GetMatchCount(container.PostDetectionRequest));
         }
 
+        // Feed metadata failures must fail the invocation so Cosmos retries the batch.
+        [Fact]
+        public async Task PostToOrcasite_RetriesWhenFeedMetadataIsUnavailable()
+        {
+            var function = CreateFunction(new CaptureHandler { FeedStatus = HttpStatusCode.ServiceUnavailable });
+            var table = OrcasiteTestHelper.CreateTableClient();
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                function.ProcessDocumentsAsync(OrcasiteTestHelper.GetSampleOrcaHelloDetections(), table));
+
+            Assert.Contains("feeds", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(Mock.Get(table).Invocations);
+        }
+
         // Distinct model reports share a record, while later updates retain their contents.
         [Fact]
         public async Task PostToOrcasite_DeduplicatesAcrossBatchesAndPreservesUpdates()
@@ -104,7 +118,7 @@ namespace NotificationSystem.Tests.Unit
             newer["_ts"] = 200;
             newer["reviewed"] = true;
             newer["comments"] = "Latest";
-            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(newer), Element(first) }, table));
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(newer), Element(first), Element(newer) }, table));
             Assert.Equal(2, handler.Posts.Count);
             Assert.Equal("Latest", handler.Posts[1]["description"]!.GetValue<string>());
         }
@@ -130,35 +144,31 @@ namespace NotificationSystem.Tests.Unit
             Assert.Equal("Latest", handler.Posts[1]["description"]!.GetValue<string>());
         }
 
-        // Snapshot ordering is per Cosmos document, not shared across model reports.
+        // Cosmos versions from different documents cannot suppress a later moderator update.
         [Fact]
         public async Task PostToOrcasite_TracksVersionsPerDocument()
         {
             var handler = new CaptureHandler();
             var function = CreateFunction(handler);
             var table = OrcasiteTestHelper.CreateTableClient();
-            var modelB = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
-            modelB["id"] = "model-b";
-            modelB["_ts"] = 200;
-            modelB["reviewed"] = true;
-            modelB["comments"] = "Reviewed at 200";
-            var modelA = modelB.DeepClone();
-            modelA["id"] = "model-a";
-            modelA["_ts"] = 300;
-            modelA["reviewed"] = false;
-            modelA.AsObject().Remove("comments");
-            var updatedModelB = modelB.DeepClone();
-            updatedModelB["_ts"] = 250;
-            updatedModelB["comments"] = "Reviewed at 250";
-
-            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(modelB) }, table));
-            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(modelA) }, table));
-            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(updatedModelB) }, table));
-            Assert.Equal(2, handler.Posts.Count);
-            Assert.Equal("Reviewed at 250", handler.Posts[1]["description"]!.GetValue<string>());
+            var first = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            first["_ts"] = 100;
+            var reviewed = first.DeepClone();
+            reviewed["id"] = "other-model";
+            reviewed["_ts"] = 200;
+            reviewed["reviewed"] = true;
+            reviewed["comments"] = "Initial review";
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(reviewed) }, table));
+            first["_ts"] = 300;
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first) }, table));
+            reviewed["_ts"] = 250;
+            reviewed["comments"] = "Updated review";
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(reviewed) }, table));
+            Assert.Equal(4, handler.Posts.Count);
+            Assert.Equal("Updated review", handler.Posts[^1]["description"]!.GetValue<string>());
         }
 
-        // Expired claims are recoverable without losing the first Orcasite key or completed-post state.
+        // Expired claims are recoverable without losing completed-post state.
         [Fact]
         public async Task PostToOrcasite_ReclaimsExpiredClaimPreservingState()
         {
@@ -170,7 +180,7 @@ namespace NotificationSystem.Tests.Unit
                 ["DetectionId"] = "existing-orcasite-key",
                 ["State"] = "Pending",
                 ["Owner"] = "abandoned-owner",
-                ["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["LeaseExpires"] = DateTimeOffset.UtcNow.AddMinutes(-1),
                 ["HasPost"] = true
             };
             var table = OrcasiteTestHelper.CreateTableClient(new[] { claim });
@@ -192,7 +202,7 @@ namespace NotificationSystem.Tests.Unit
                 ["DetectionId"] = "existing-orcasite-key",
                 ["State"] = "Pending",
                 ["Owner"] = "abandoned-owner",
-                ["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["LeaseExpires"] = DateTimeOffset.UtcNow.AddMinutes(-1),
                 ["HasPost"] = false
             };
             var table = OrcasiteTestHelper.CreateTableClient(new[] { claim });
@@ -201,32 +211,105 @@ namespace NotificationSystem.Tests.Unit
             Assert.Equal("existing-orcasite-key", handler.Posts.Single()["idempotency_key"]!.GetValue<string>());
         }
 
-        // Permanent validation failures are skipped so later valid detections in the batch can proceed.
+        // Invalid and unsupported inputs are skipped without blocking subsequent detections.
         [Fact]
         public async Task PostToOrcasite_SkipsPermanentInputFailure()
         {
             var handler = new CaptureHandler();
             var function = CreateFunction(handler);
-            var invalid = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
-            invalid["location"]!["id"] = "unknown-feed";
             var valid = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            var missingId = valid.DeepClone();
+            missingId.AsObject().Remove("id");
+            var unknownFeed = valid.DeepClone();
+            unknownFeed["location"]!["id"] = "unknown-feed";
+            var invalidTimestamp = valid.DeepClone();
+            invalidTimestamp["timestamp"] = "invalid";
             valid["id"] = "valid-detection";
-
-            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(invalid), Element(valid) }, OrcasiteTestHelper.CreateTableClient()));
+            Assert.True(await function.ProcessDocumentsAsync(new[]
+            {
+                Element(missingId), Element(unknownFeed), Element(invalidTimestamp), Element(valid)
+            }, OrcasiteTestHelper.CreateTableClient()));
             Assert.Single(handler.Posts);
-            Assert.Equal("valid-detection", handler.Posts[0]["idempotency_key"]!.GetValue<string>());
         }
 
-        // Permanent Table Storage failures reach the trigger retry policy instead of looping forever.
+        // Orcasite retains timestamp formats while deduplicating equivalent instants.
         [Fact]
-        public async Task PostToOrcasite_PropagatesPermanentStorageFailure()
+        public async Task PostToOrcasite_AcceptsEquivalentTimestampFormats()
         {
             var handler = new CaptureHandler();
             var function = CreateFunction(handler);
-            var documents = OrcasiteTestHelper.GetSampleOrcaHelloDetections();
+            var table = OrcasiteTestHelper.CreateTableClient();
+            var first = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            var duplicate = first.DeepClone();
+            duplicate["id"] = "other-model";
+            duplicate["timestamp"] = DateTimeOffset.Parse(first["timestamp"]!.GetValue<string>())
+                .ToString("MM/dd/yyyy HH:mm:ss.fffffff zzz", CultureInfo.InvariantCulture);
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(duplicate) }, table));
+            Assert.Single(handler.Posts);
+        }
 
-            await Assert.ThrowsAsync<RequestFailedException>(() =>
-                function.ProcessDocumentsAsync(documents, OrcasiteTestHelper.CreateTableClient(permanentUpsertFailures: 1)));
+        // Only transient Orcasite API failures fail the batch.
+        [Theory]
+        [InlineData(HttpStatusCode.BadRequest, true)]
+        [InlineData(HttpStatusCode.Unauthorized, true)]
+        [InlineData(HttpStatusCode.RequestTimeout, false)]
+        [InlineData(HttpStatusCode.TooManyRequests, false)]
+        [InlineData(HttpStatusCode.ServiceUnavailable, false)]
+        public async Task PostToOrcasite_ClassifiesApiFailures(HttpStatusCode status, bool completed)
+        {
+            var handler = new CaptureHandler { FirstStatus = status };
+            var function = CreateFunction(handler);
+            var documents = OrcasiteTestHelper.GetSampleOrcaHelloDetections();
+            Assert.Equal(completed, await function.ProcessDocumentsAsync(documents, OrcasiteTestHelper.CreateTableClient()));
+        }
+
+        // Permanent persistence failures reach the trigger instead of spinning indefinitely.
+        [Theory]
+        [InlineData(400)]
+        [InlineData(403)]
+        public async Task PostToOrcasite_PropagatesPermanentStorageFailure(int status)
+        {
+            var function = CreateFunction(new CaptureHandler());
+            var table = OrcasiteTestHelper.CreateTableClient();
+            Mock.Get(table).Setup(x => x.UpsertEntityAsync(It.IsAny<TableEntity>(), TableUpdateMode.Replace, default))
+                .ThrowsAsync(new RequestFailedException(status, "Permanent failure"));
+            var error = await Assert.ThrowsAsync<RequestFailedException>(() =>
+                function.ProcessDocumentsAsync(OrcasiteTestHelper.GetSampleOrcaHelloDetections(), table)
+                    .WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(status, error.Status);
+        }
+
+        // An uncertain release response cannot overwrite a subsequent claim owner.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PostToOrcasite_ReleaseRetryRechecksOwnership(bool acquiredByAnotherWriter)
+        {
+            bool failed = false;
+            var table = OrcasiteTestHelper.CreateTableClient(afterUpdate: entity =>
+            {
+                if (!failed && entity.GetString("State") == "Ready")
+                {
+                    failed = true;
+                    if (acquiredByAnotherWriter)
+                    {
+                        entity["Owner"] = "next-owner";
+                        entity["State"] = "Pending";
+                    }
+                    throw new RequestFailedException(503, "Response lost");
+                }
+            });
+            var function = CreateFunction(new CaptureHandler());
+            Assert.True(await function.ProcessDocumentsAsync(
+                OrcasiteTestHelper.GetSampleOrcaHelloDetections(), table));
+            var inserted = Assert.IsType<TableEntity>(
+                Mock.Get(table).Invocations.First(x => x.Method.Name == "AddEntityAsync").Arguments[0]);
+            var claim = (await table.GetEntityAsync<TableEntity>(inserted.PartitionKey, inserted.RowKey)).Value;
+            Assert.Equal(acquiredByAnotherWriter ? "Pending" : "Ready", claim.GetString("State"));
+            if (acquiredByAnotherWriter)
+            {
+                Assert.Equal("next-owner", claim.GetString("Owner"));
+            }
         }
 
         // Concurrent model reports must not both create an Orcasite post.
@@ -314,6 +397,8 @@ namespace NotificationSystem.Tests.Unit
             public List<JsonNode> Posts { get; } = new();
             public bool BlockFirst { get; init; }
             public bool FailFirst { get; init; }
+            public HttpStatusCode? FirstStatus { get; init; }
+            public HttpStatusCode? FeedStatus { get; init; }
             public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -323,7 +408,7 @@ namespace NotificationSystem.Tests.Unit
                 if (request.Method == HttpMethod.Get)
                 {
                     var directory = OrcasiteTestHelper.FindSolutionDirectory()!;
-                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    return new HttpResponseMessage(FeedStatus ?? HttpStatusCode.OK)
                     {
                         Content = new StringContent(File.ReadAllText(Path.Combine(directory, "TestData", "OrcasiteFeeds.json")))
                     };
@@ -335,7 +420,9 @@ namespace NotificationSystem.Tests.Unit
                     Started.TrySetResult();
                     await Release.Task.WaitAsync(cancellationToken);
                 }
-                return new HttpResponseMessage(Posts.Count == 1 && FailFirst ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Created)
+                return new HttpResponseMessage(Posts.Count == 1
+                    ? FirstStatus ?? (FailFirst ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Created)
+                    : HttpStatusCode.Created)
                 {
                     Content = new StringContent("{}")
                 };

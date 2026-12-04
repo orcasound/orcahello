@@ -10,6 +10,7 @@ using RateLimiter;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -52,6 +53,7 @@ namespace NotificationSystem
             }
 
             var notifiedMinutes = new HashSet<string>();
+            ExceptionDispatchInfo failure = null;
             var timeConstraint = TimeLimiter.GetFromMaxCountByInterval(SendRate, TimeSpan.FromSeconds(1));
             foreach (var document in input)
             {
@@ -81,35 +83,44 @@ namespace NotificationSystem
                 _logger.LogInformation("Retrieving email list and sending notifications");
                 foreach (var emailEntity in recipients)
                 {
-                    await timeConstraint;
-                    string recipientKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(emailEntity.Email)));
-                    var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}")
-                    {
-                        ["State"] = "Pending",
-                        ["Owner"] = Guid.NewGuid().ToString(),
-                        ["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration)
-                    };
-                    if (!await TryClaimAsync(tableClient, notification))
-                    {
-                        continue;
-                    }
-
                     try
                     {
-                        var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
-                            emailEntity.Email, emailSubject, body);
-                        await _emailService.SendEmailAsync(email);
+                        await timeConstraint;
+                        string recipientKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(emailEntity.Email)));
+                        var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}")
+                        {
+                            ["State"] = "Pending",
+                            ["Owner"] = Guid.NewGuid().ToString(),
+                            ["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration)
+                        };
+                        if (!await TryClaimAsync(tableClient, notification))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
+                                emailEntity.Email, emailSubject, body);
+                            await _emailService.SendEmailAsync(email);
+                        }
+                        catch (Exception deliveryError)
+                        {
+                            _logger.LogError(deliveryError, "Moderator email delivery failed; releasing notification claim");
+                            await ReleaseClaimAsync(tableClient, notification, deliveryError);
+                            throw;
+                        }
+                        notification["State"] = "Sent";
+                        await MarkSentAsync(tableClient, notification);
                     }
-                    catch (Exception deliveryError)
+                    catch (Exception error)
                     {
-                        _logger.LogError(deliveryError, "Moderator email delivery failed; releasing notification claim");
-                        await ReleaseClaimAsync(tableClient, notification, deliveryError);
-                        throw;
+                        _logger.LogError(error, "Moderator notification failed for detection {NotificationKey}; continuing the batch", notificationKey);
+                        failure ??= ExceptionDispatchInfo.Capture(error);
                     }
-                    notification["State"] = "Sent";
-                    await MarkSentAsync(tableClient, notification);
                 }
             }
+            failure?.Throw();
         }
 
         /// <summary>
@@ -259,7 +270,10 @@ namespace NotificationSystem
                     if (current.GetString("Owner") != notification.GetString("Owner") ||
                         current.GetString("State") == "Abandoned")
                     {
-                        throw new InvalidOperationException("Moderator notification claim ownership was lost.", error);
+                        _logger.LogWarning(
+                            "Moderator notification claim {RowKey} is no longer owned by this invocation; leaving the current claim unchanged.",
+                            notification.RowKey);
+                        return;
                     }
                     if (current.GetString("State") == "Sent")
                     {

@@ -114,11 +114,9 @@ namespace NotificationSystem.Models
                 if (_orcasiteFeedsArray == null)
                 {
                     _logger.LogError("Failed to retrieve orcasite feeds.");
+                    throw new InvalidOperationException("Failed to retrieve Orcasite feeds.");
                 }
-                else
-                {
-                    HydrophoneLocations.Initialize(GetLocationToHydrophoneIdMap(_orcasiteFeedsArray.Value));
-                }
+                HydrophoneLocations.Initialize(GetLocationToHydrophoneIdMap(_orcasiteFeedsArray.Value));
 
                 string? currentEpochStart = configuration["CURRENT_EPOCH_START"];
                 if (currentEpochStart != null)
@@ -129,7 +127,7 @@ namespace NotificationSystem.Models
                     }
                 }
             }
-            _initialized = _orcasiteFeedsArray != null;
+            _initialized = true;
         }
 
         private static IReadOnlyDictionary<string, string> GetLocationToHydrophoneIdMap(JsonElement feedsArray)
@@ -426,7 +424,7 @@ namespace NotificationSystem.Models
                 return false;
             }
             idString = id.GetString();
-            if (idString == null)
+            if (string.IsNullOrWhiteSpace(idString))
             {
                 _logger.LogError($"Couldn't get ID as a string");
                 return false;
@@ -473,11 +471,43 @@ namespace NotificationSystem.Models
         }
 
         /// <summary>
+        /// Reject unsupported or malformed detections before acquiring persistent delivery state.
+        /// </summary>
+        public bool IsValidDetection(JsonElement document)
+        {
+            if (_orcasiteFeedsArray == null)
+            {
+                return true;
+            }
+            try
+            {
+                return ParseMachineDetection(document.GetRawText(), out _, out _, out _, out _) &&
+                    DateTimeOffset.TryParse(document.GetProperty("timestamp").GetString(), out _);
+            }
+            catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or
+                FormatException or ArgumentException or JsonException)
+            {
+                _logger.LogError(error, "Skipping invalid Orcasite detection");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Given a machine detection (in JSON), report it to Orcasite.
         /// </summary>
         /// <param name="json">Machine detection</param>
-        /// <returns>The outcome of posting or validating the detection.</returns>
-        public async Task<OrcasitePostResult> PostDetectionAsync(
+        /// <returns>true when the detection was posted successfully.</returns>
+        public async Task<bool> PostDetectionAsync(
+            string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
+        {
+            return await PostDetectionWithResultAsync(json, idempotencyKey, overrideDescription, description) ==
+                OrcasitePostResult.Succeeded;
+        }
+
+        /// <summary>
+        /// Distinguishes permanent input rejection from retryable delivery failures.
+        /// </summary>
+        public async Task<OrcasitePostResult> PostDetectionWithResultAsync(
             string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
         {
             if (_orcasiteFeedsArray == null)

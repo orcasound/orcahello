@@ -591,12 +591,52 @@ namespace NotificationSystem.Tests.Integration
                 }
             }
 
+            // A stale sender cannot overwrite a claim acquired after the email was delivered.
+            [Fact]
+            public async Task ProcessDocumentsAsync_DoesNotOverwriteReacquiredClaimAfterDelivery()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(loseOwnershipOnMarkSent: true);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    const string recipient = "moderator@example.com";
+                    await function.ProcessDocumentsAsync(
+                        table.Object, input, new[] { new ModeratorEmailEntity(recipient) });
+
+                    var claim = Assert.IsType<TableEntity>(
+                        Mock.Get(table.Object).Invocations.First(x => x.Method.Name == "AddEntityAsync").Arguments[0]);
+                    var current = (await table.Object.GetEntityAsync<TableEntity>(
+                        claim.PartitionKey, claim.RowKey)).Value;
+                    Assert.Equal("replacement-owner", current.GetString("Owner"));
+                    Assert.Equal("Pending", current.GetString("State"));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
             // Simulates persisted notification records without contacting Azure Table Storage.
             private static Mock<TableClient> CreateTableClientMock(
                 int cleanupFailures = 0,
                 int markSentFailures = 0,
                 int permanentCleanupFailures = 0,
-                string? abandonedEmail = null)
+                string? abandonedEmail = null,
+                bool loseOwnershipOnMarkSent = false)
             {
                 var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
@@ -638,7 +678,6 @@ namespace NotificationSystem.Tests.Integration
                             throw new RequestFailedException(409, "Conflict");
                         }
                         entity.ETag = stored.ETag;
-
                         return Mock.Of<Response>();
                     });
                 tableClientMock.Setup(x => x.DeleteEntityAsync(
@@ -681,7 +720,19 @@ namespace NotificationSystem.Tests.Integration
                         {
                             throw new RequestFailedException(503, "Storage unavailable");
                         }
-                        if (!notifications.TryGetValue(entity.RowKey, out var existing) || existing.ETag != etag)
+                        if (loseOwnershipOnMarkSent && entity.GetString("State") == "Sent")
+                        {
+                            if (notifications.TryGetValue(entity.RowKey, out var pendingClaim))
+                            {
+                                var replacement = Copy(pendingClaim);
+                                replacement["Owner"] = "replacement-owner";
+                                replacement.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                                notifications[entity.RowKey] = replacement;
+                            }
+                            loseOwnershipOnMarkSent = false;
+                            throw new RequestFailedException(412, "Precondition failed");
+                        }
+                        if (!notifications.TryGetValue(entity.RowKey, out var current) || current.ETag != etag)
                         {
                             throw new RequestFailedException(412, "Precondition failed");
                         }
