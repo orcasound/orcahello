@@ -221,7 +221,7 @@ namespace NotificationSystem.Tests.Integration
                     emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()),
                         Times.Exactly(expectedNotifications * recipients.Count));
                     tableClientMock.Verify(x => x.DeleteEntityAsync(
-                        It.IsAny<string>(), It.IsAny<string>(), default, default), Times.Never);
+                        It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ETag>(), default), Times.Never);
                 }
                 finally
                 {
@@ -270,7 +270,7 @@ namespace NotificationSystem.Tests.Integration
                     }
 
                     tableClientMock.Verify(x => x.DeleteEntityAsync(
-                        It.IsAny<string>(), It.IsAny<string>(), default, default),
+                        It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ETag>(), default),
                         reviewed ? Times.Never : Times.Once);
                     emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
                         .Returns(Task.CompletedTask);
@@ -327,22 +327,116 @@ namespace NotificationSystem.Tests.Integration
                     var firstSend = first.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
                     await sending.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                    try
-                    {
-                        await second.ProcessDocumentsAsync(tableClientMock.Object, input, recipients)
-                            .WaitAsync(TimeSpan.FromSeconds(5));
-                    }
-                    finally
-                    {
-                        release.TrySetResult();
-                    }
-
+                    var secondSend = second.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+                    release.TrySetResult();
                     await firstSend;
+                    await secondSend.WaitAsync(TimeSpan.FromSeconds(5));
                     emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
                 }
                 finally
                 {
                     release.TrySetResult();
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // A concurrent invocation must retry after the first delivery fails.
+            [Fact]
+            public async Task ProcessDocumentsAsync_ConcurrentFailureReleasesClaim()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    int attempts = 0;
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(async () =>
+                    {
+                        if (Interlocked.Increment(ref attempts) == 1)
+                        {
+                            sending.SetResult();
+                            await release.Task;
+                            throw new InvalidOperationException("Delivery failed.");
+                        }
+                    });
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock();
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { id = "hydrophone", name = "MaST Center" }
+                    }) };
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    var first = function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    await sending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    var second = function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    release.SetResult();
+                    await Assert.ThrowsAsync<InvalidOperationException>(() => first);
+                    await second.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(2, attempts);
+                }
+                finally
+                {
+                    release.TrySetResult();
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Location IDs remain stable when display names differ across models.
+            [Fact]
+            public async Task ProcessDocumentsAsync_UsesLocationIdInsteadOfName()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock();
+                    var timestamp = DateTime.UtcNow;
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    var first = JsonSerializer.SerializeToElement(new { timestamp, location = new { id = "one", name = "Old name" } });
+                    var duplicate = JsonSerializer.SerializeToElement(new { timestamp, location = new { id = "one", name = "New name" } });
+                    var other = JsonSerializer.SerializeToElement(new { timestamp, location = new { id = "two", name = "Old name" } });
+                    await function.ProcessDocumentsAsync(table.Object, new[] { first }, recipients);
+                    await function.ProcessDocumentsAsync(table.Object, new[] { duplicate, other }, recipients);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Exactly(2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Cleanup retries transient storage failures and preserves the delivery exception.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RetriesClaimCleanup()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.SetupSequence(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .ThrowsAsync(new InvalidOperationException("Delivery failed."))
+                        .Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(cleanupFailures: 1);
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
+                    }) };
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(table.Object, input, recipients));
+                    Assert.Equal("Delivery failed.", error.Message);
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Exactly(2));
+                }
+                finally
+                {
                     Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
                 }
             }
@@ -393,13 +487,14 @@ namespace NotificationSystem.Tests.Integration
             }
 
             // Simulates persisted notification records without contacting Azure Table Storage.
-            private static Mock<TableClient> CreateTableClientMock()
+            private static Mock<TableClient> CreateTableClientMock(int cleanupFailures = 0)
             {
                 var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
                 tableClientMock.Setup(x => x.AddEntityAsync(It.IsAny<TableEntity>(), default))
                     .ReturnsAsync((TableEntity entity, CancellationToken token) =>
                     {
+                        entity.ETag = new ETag($"\"{Guid.NewGuid()}\"");
                         if (!notifications.TryAdd(entity.RowKey, entity))
                         {
                             throw new RequestFailedException(409, "Conflict");
@@ -408,10 +503,40 @@ namespace NotificationSystem.Tests.Integration
                         return Mock.Of<Response>();
                     });
                 tableClientMock.Setup(x => x.DeleteEntityAsync(
-                    "ModeratorNotification", It.IsAny<string>(), default, default))
+                    "ModeratorNotification", It.IsAny<string>(), It.IsAny<ETag>(), default))
                     .Callback<string, string, ETag, CancellationToken>((partitionKey, rowKey, etag, token) =>
-                        notifications.TryRemove(rowKey, out _))
+                    {
+                        if (cleanupFailures-- > 0)
+                        {
+                            throw new RequestFailedException(503, "Storage unavailable");
+                        }
+                        if (notifications.TryGetValue(rowKey, out var existing) && existing.ETag == etag)
+                        {
+                            notifications.TryRemove(rowKey, out _);
+                        }
+                        else
+                        {
+                            throw new RequestFailedException(412, "Precondition failed");
+                        }
+                    })
                     .ReturnsAsync(Mock.Of<Response>());
+                tableClientMock.Setup(x => x.GetEntityAsync<TableEntity>(
+                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), default))
+                    .ReturnsAsync((string partitionKey, string rowKey, IEnumerable<string> select, CancellationToken token) =>
+                    {
+                        if (!notifications.TryGetValue(rowKey, out var entity))
+                        {
+                            throw new RequestFailedException(404, "Not found");
+                        }
+                        return Response.FromValue(entity, Mock.Of<Response>());
+                    });
+                tableClientMock.Setup(x => x.UpsertEntityAsync(
+                    It.IsAny<TableEntity>(), TableUpdateMode.Replace, default))
+                    .ReturnsAsync((TableEntity entity, TableUpdateMode mode, CancellationToken token) =>
+                    {
+                        notifications[entity.RowKey] = entity;
+                        return Mock.Of<Response>();
+                    });
                 return tableClientMock;
             }
     }

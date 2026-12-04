@@ -9,7 +9,6 @@ using NotificationSystem.Utilities;
 using RateLimiter;
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -62,9 +61,7 @@ namespace NotificationSystem
 
                 DateTime documentTimeStamp = document.GetProperty("timestamp").GetDateTimeOffset().UtcDateTime;
                 string location = document.GetProperty("location").GetProperty("name").GetString();
-                string timeStamp = documentTimeStamp.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-                string locationKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(location ?? string.Empty)));
-                string notificationKey = $"{timeStamp}-{locationKey}";
+                string notificationKey = DetectionIdentity.Create(document);
 
                 if (!notifiedMinutes.Add(notificationKey))
                 {
@@ -84,12 +81,12 @@ namespace NotificationSystem
                 {
                     await timeConstraint;
                     string recipientKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(emailEntity.Email)));
-                    var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}");
-                    try
+                    var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}")
                     {
-                        await tableClient.AddEntityAsync(notification);
-                    }
-                    catch (RequestFailedException ex) when (ex.Status == 409)
+                        ["State"] = "Pending",
+                        ["Owner"] = Guid.NewGuid().ToString()
+                    };
+                    if (!await TryClaimAsync(tableClient, notification))
                     {
                         continue;
                     }
@@ -100,16 +97,77 @@ namespace NotificationSystem
                             emailEntity.Email, emailSubject, body);
                         await _emailService.SendEmailAsync(email);
                     }
-                    catch
+                    catch (Exception deliveryError)
                     {
-                        await tableClient.DeleteEntityAsync(notification.PartitionKey, notification.RowKey);
+                        _logger.LogError(deliveryError, "Moderator email delivery failed; releasing notification claim");
+                        await ReleaseClaimAsync(tableClient, notification, deliveryError);
                         throw;
                     }
+                    notification["State"] = "Sent";
+                    await tableClient.UpsertEntityAsync(notification, TableUpdateMode.Replace);
+                }
+            }
+        }
+
+        // Wait for an in-flight claim to complete or be released, rather than treating it as sent.
+        private static async Task<bool> TryClaimAsync(TableClient tableClient, TableEntity notification)
+        {
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                try
+                {
+                    await tableClient.AddEntityAsync(notification);
+                    return true;
+                }
+                catch (RequestFailedException ex) when (ex.Status == 409)
+                {
+                    try
+                    {
+                        var existing = await tableClient.GetEntityAsync<TableEntity>(notification.PartitionKey, notification.RowKey);
+                        if (!existing.Value.TryGetValue("State", out var state) || (string)state == "Sent")
+                        {
+                            return false;
+                        }
+                    }
+                    catch (RequestFailedException readError) when (readError.Status == 404)
+                    {
+                        continue;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(1));
+                }
+            }
+            throw new InvalidOperationException("Notification claim is still pending; retry the batch.");
+        }
+
+        // Retry transient cleanup failures without replacing the original delivery exception.
+        private async Task ReleaseClaimAsync(TableClient tableClient, TableEntity notification, Exception deliveryError)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    var current = await tableClient.GetEntityAsync<TableEntity>(notification.PartitionKey, notification.RowKey);
+                    if (!current.Value.TryGetValue("Owner", out var owner) || !Equals(owner, notification["Owner"]))
+                    {
+                        return;
+                    }
+                    await tableClient.DeleteEntityAsync(notification.PartitionKey, notification.RowKey, current.Value.ETag);
+                    return;
+                }
+                catch (RequestFailedException ex) when (ex.Status == 404 || ex.Status == 412)
+                {
+                    return;
+                }
+                catch (Exception cleanupError)
+                {
+                    _logger.LogError(cleanupError, "Failed to release notification claim after delivery error: {DeliveryError}", deliveryError.Message);
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
                 }
             }
         }
 
         [Function("SendModeratorEmail")]
+        [FixedDelayRetry(-1, "00:00:10")]
         public async Task Run(
             [CosmosDBTrigger(
                 databaseName: "predictions",

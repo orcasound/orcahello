@@ -15,6 +15,7 @@ One Azure Function is used to notify the [Orcasite JSON API](https://live.orcaso
 - A change in the Cosmos DB metadata store triggers the PostToOrcasite function
 - The Orcasite feeds API is used to map an OrcaHello location id to an Orcasite feed id
 - The function then calls the Orcasite Detection API to post a detection to Orcasite
+- Posts use a key based on the exact UTC detection timestamp and location ID, so Orcasite upserts model reports for the same detection into one record. Repeated posts can update that record's attributes. Existing records keyed by detection ID are not retroactively merged.
 
 ### Update email list
 
@@ -63,7 +64,8 @@ In the moderators flow:
 - A change in the Cosmos DB metadata store triggers the SendModeratorEmail function
 - If there is a newly detected orca call that requires a moderator to validate, the function fetches the relevant email list
 - The function then calls AWS Simple Email Service to send emails to moderators
-- Notifications are sent once per moderator, UTC detection minute, and location, regardless of which model reported the detection. Atomic claims in the existing `EmailList` table under the `ModeratorNotification` partition suppress duplicates across concurrent batches. Failed sends release their claims so they can be retried without resending to moderators who already received the notification. A process interruption after claiming but before delivery can leave that notification unsent.
+- Notifications are sent once per moderator, exact UTC detection timestamp, and location, regardless of which model reported the detection. Location IDs are used when present; legacy records fall back to a case-insensitive location name. Atomic claims in the existing `EmailList` table under the `ModeratorNotification` partition suppress duplicates across concurrent batches. Pending claims are retried instead of being treated as sent, and failed sends retry claim cleanup before propagating the delivery failure. Successful claims are retained. The change to location IDs and exact timestamps does not match claims written by older versions.
+- A process interruption after claiming, or after delivery but before recording success, can leave a pending claim. Pending claims are not automatically expired because that could duplicate an email still being sent. Investigate delivery before manually removing a stranded `ModeratorNotification` row; the trigger retries pending claims rather than silently dropping them.
 
 In the subscribers flow:
 

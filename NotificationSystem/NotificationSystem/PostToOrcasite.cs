@@ -3,6 +3,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using NotificationSystem.Models;
+using NotificationSystem.Utilities;
 using RateLimiter;
 using System;
 using System.Collections.Generic;
@@ -38,10 +39,26 @@ namespace NotificationSystem
             await _helper.InitializeAsync(_configuration);
 
             var timeConstraint = TimeLimiter.GetFromMaxCountByInterval(SendRate, TimeSpan.FromSeconds(1));
+            var posted = new HashSet<string>();
             int remaining = input.Count;
 
             foreach (var document in input)
             {
+                string key;
+                try
+                {
+                    key = DetectionIdentity.Create(document);
+                }
+                catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException)
+                {
+                    _logger.LogError(ex, "Invalid detection identity");
+                    return false;
+                }
+                if (!posted.Add(key))
+                {
+                    remaining--;
+                    continue;
+                }
                 bool ok = await _helper.PostDetectionAsync(document.ToString());
                 if (!ok)
                 {
