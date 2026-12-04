@@ -463,11 +463,16 @@ namespace NotificationSystem.Models
         /// </summary>
         /// <param name="json">Machine detection</param>
         /// <returns>true on success, false on failure</returns>
-        public async Task<bool> PostDetectionAsync(string json, string idempotencyKey = null)
+        public async Task<bool> PostDetectionAsync(
+            string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
         {
             if (!ParseMachineDetection(json, out var id, out var timestamp, out var feedId, out var comments))
             {
                 return false;
+            }
+            if (overrideDescription)
+            {
+                comments = description;
             }
 
             // Compose a detection post.

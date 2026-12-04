@@ -75,10 +75,33 @@ namespace NotificationSystem.Tests.Unit
             Assert.Equal(initialKey, handler.Posts[3]["idempotency_key"]!.GetValue<string>());
             Assert.Equal("Moderator update", handler.Posts[3]["description"]!.GetValue<string>());
 
-            first["comments"] = "Original updated";
+            first["comments"] = "AI update";
             Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(first) }, table));
             Assert.Equal(5, handler.Posts.Count);
-            Assert.Equal("Original updated", handler.Posts[4]["description"]!.GetValue<string>());
+            Assert.Equal("Moderator update", handler.Posts[4]["description"]!.GetValue<string>());
+            first["reviewed"] = true;
+            first["comments"] = "Original updated";
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first) }, table));
+            Assert.Equal(6, handler.Posts.Count);
+            Assert.Equal("Original updated", handler.Posts[5]["description"]!.GetValue<string>());
+        }
+
+        // An older Cosmos snapshot must not overwrite a later posted update.
+        [Fact]
+        public async Task PostToOrcasite_IgnoresOlderSnapshots()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var table = OrcasiteTestHelper.CreateTableClient();
+            var first = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            first["_ts"] = 100;
+            var newer = first.DeepClone();
+            newer["_ts"] = 200;
+            newer["reviewed"] = true;
+            newer["comments"] = "Latest";
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(newer), Element(first) }, table));
+            Assert.Equal(2, handler.Posts.Count);
+            Assert.Equal("Latest", handler.Posts[1]["description"]!.GetValue<string>());
         }
 
         // Concurrent model reports must not both create an Orcasite post.

@@ -90,14 +90,42 @@ namespace NotificationSystem
                 }
 
                 bool reviewed = document.TryGetProperty("reviewed", out var value) && value.ValueKind == JsonValueKind.True;
+                bool hasVersion = document.TryGetProperty("_ts", out var versionElement) && versionElement.ValueKind == JsonValueKind.Number &&
+                    versionElement.TryGetInt64(out _);
+                long version = hasVersion ? versionElement.GetInt64() : 0;
+                if (hasVersion && claim.GetInt64("LatestVersion") is long latestVersion && version < latestVersion)
+                {
+                    await SaveAsync(tableClient, new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint });
+                    return true;
+                }
                 bool post = claim.GetBoolean("HasPost") != true || previous != null || reviewed;
-                if (post && !await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId")))
+                string reviewedId = claim.GetString("ReviewedId");
+                bool preserveDescription = !reviewed && reviewedId != null && reviewedId != id;
+                if (post && !await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId"),
+                    preserveDescription, claim.GetString("ReviewedComments")))
                 {
                     return false;
                 }
                 if (post)
                 {
                     claim["HasPost"] = true;
+                    if (hasVersion)
+                    {
+                        claim["LatestVersion"] = version;
+                    }
+                    if (reviewed)
+                    {
+                        claim["ReviewedId"] = id;
+                        if (document.TryGetProperty("comments", out var comments) && comments.ValueKind == JsonValueKind.String)
+                            claim["ReviewedComments"] = comments.GetString();
+                        else
+                            claim.Remove("ReviewedComments");
+                    }
+                    else if (reviewedId == id)
+                    {
+                        claim.Remove("ReviewedId");
+                        claim.Remove("ReviewedComments");
+                    }
                     await SaveAsync(tableClient, claim);
                 }
 
