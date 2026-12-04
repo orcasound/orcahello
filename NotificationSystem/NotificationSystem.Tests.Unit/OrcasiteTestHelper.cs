@@ -1,4 +1,6 @@
-﻿using Microsoft.Azure.Documents;
+﻿using Azure;
+using Azure.Data.Tables;
+using Microsoft.Azure.Documents;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Newtonsoft.Json;
@@ -13,6 +15,74 @@ namespace NotificationSystem.Tests.Common
     public class OrcasiteTestHelper
     {
         private static string _solutionDirectory;
+
+        // Simulate atomic table operations and ETags for Orcasite claims.
+        public static TableClient CreateTableClient()
+        {
+            var entities = new Dictionary<(string, string), TableEntity>();
+            var gate = new object();
+            var mock = new Mock<TableClient>();
+            static TableEntity Copy(TableEntity source)
+            {
+                var copy = new TableEntity(source.PartitionKey, source.RowKey) { ETag = source.ETag };
+                foreach (var property in source)
+                {
+                    if (property.Key != "PartitionKey" && property.Key != "RowKey" && property.Key != "Timestamp")
+                        copy[property.Key] = property.Value;
+                }
+                return copy;
+            }
+            mock.Setup(x => x.AddEntityAsync(It.IsAny<TableEntity>(), default))
+                .ReturnsAsync((TableEntity entity, CancellationToken token) =>
+                {
+                    lock (gate)
+                    {
+                        var key = (entity.PartitionKey, entity.RowKey);
+                        if (entities.ContainsKey(key)) throw new RequestFailedException(409, "Conflict");
+                        var copy = Copy(entity);
+                        copy.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                        entities.Add(key, copy);
+                        return Mock.Of<Response>();
+                    }
+                });
+            mock.Setup(x => x.GetEntityAsync<TableEntity>(It.IsAny<string>(), It.IsAny<string>(),
+                    It.IsAny<IEnumerable<string>>(), default))
+                .ReturnsAsync((string partition, string row, IEnumerable<string> select, CancellationToken token) =>
+                {
+                    lock (gate)
+                    {
+                        if (!entities.TryGetValue((partition, row), out var entity))
+                            throw new RequestFailedException(404, "Not found");
+                        return Response.FromValue(Copy(entity), Mock.Of<Response>());
+                    }
+                });
+            mock.Setup(x => x.UpdateEntityAsync(It.IsAny<TableEntity>(), It.IsAny<ETag>(), TableUpdateMode.Replace, default))
+                .ReturnsAsync((TableEntity entity, ETag etag, TableUpdateMode mode, CancellationToken token) =>
+                {
+                    lock (gate)
+                    {
+                        var key = (entity.PartitionKey, entity.RowKey);
+                        if (!entities.TryGetValue(key, out var current) || current.ETag != etag)
+                            throw new RequestFailedException(412, "Precondition failed");
+                        var copy = Copy(entity);
+                        copy.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                        entities[key] = copy;
+                        return Mock.Of<Response>();
+                    }
+                });
+            mock.Setup(x => x.UpsertEntityAsync(It.IsAny<TableEntity>(), TableUpdateMode.Replace, default))
+                .ReturnsAsync((TableEntity entity, TableUpdateMode mode, CancellationToken token) =>
+                {
+                    lock (gate)
+                    {
+                        var copy = Copy(entity);
+                        copy.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                        entities[(entity.PartitionKey, entity.RowKey)] = copy;
+                        return Mock.Of<Response>();
+                    }
+                });
+            return mock.Object;
+        }
 
         /// <summary>
         /// Find the solution directory.

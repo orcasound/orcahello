@@ -2,6 +2,7 @@
 // of OrcaHello detections to Orcasite, for data
 // analysis purposes.
 
+using Azure.Data.Tables;
 using Microsoft.Azure.Cosmos;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -27,6 +28,8 @@ after which any detections are to be posted to Orcasite.
 The following environment variables must be set:
  * aifororcasmetadatastore_DOCUMENTDB
      Must be set to the OrcaHello cosmosdb connection string.
+ * OrcaNotificationStorageSetting
+     Must be set to the notification storage connection string.
  * ORCASITE_APIKEY
      Must be set to the API key to allow Orcasite posts.
  * ORCASITE_HOSTNAME
@@ -70,6 +73,10 @@ Example:
             await orcasiteHelper.InitializeAsync(configuration);
             var functionLogger = loggerFactory.CreateLogger<PostToOrcasite>();
             var postToOrcasite = new PostToOrcasite(orcasiteHelper, functionLogger, configuration);
+            var tableClient = new TableClient(
+                Environment.GetEnvironmentVariable("OrcaNotificationStorageSetting")
+                    ?? throw new InvalidOperationException("OrcaNotificationStorageSetting not set"),
+                "EmailList");
 
             // Set up Cosmos DB client.
             string connectionString = Environment.GetEnvironmentVariable("aifororcasmetadatastore_DOCUMENTDB")
@@ -105,7 +112,7 @@ Example:
                     // incorrect timestamps, so correct for that here.
                     IReadOnlyList<JsonElement> correctedDocuments = await orcasiteHelper.FixTimestampsAsync(documents);
 
-                    bool ok = await postToOrcasite.ProcessDocumentsAsync(correctedDocuments);
+                    bool ok = await postToOrcasite.ProcessDocumentsAsync(correctedDocuments, tableClient);
                     if (ok)
                     {
                         successes++;

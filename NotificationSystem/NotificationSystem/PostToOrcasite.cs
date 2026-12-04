@@ -1,11 +1,16 @@
+using Azure;
+using Azure.Data.Tables;
 using ComposableAsync;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using NotificationSystem.Models;
+using NotificationSystem.Utilities;
 using RateLimiter;
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,7 +32,7 @@ namespace NotificationSystem
         }
 
         public async Task<bool> ProcessDocumentsAsync(
-            IReadOnlyList<JsonElement> input)
+            IReadOnlyList<JsonElement> input, TableClient tableClient)
         {
             if (input == null || input.Count == 0)
             {
@@ -42,7 +47,7 @@ namespace NotificationSystem
 
             foreach (var document in input)
             {
-                bool ok = await _helper.PostDetectionAsync(document.ToString());
+                bool ok = await PostOnceAsync(tableClient, document);
                 if (!ok)
                 {
                     return false;
@@ -56,10 +61,123 @@ namespace NotificationSystem
             return true;
         }
 
+        // Serialize reports for one detection while retaining the first document's Orcasite key.
+        private async Task<bool> PostOnceAsync(TableClient tableClient, JsonElement document)
+        {
+            string id = document.GetProperty("id").GetString();
+            if (string.IsNullOrEmpty(id))
+            {
+                throw new InvalidOperationException("Detection ID is required.");
+            }
+            string key = DetectionIdentity.Create(document);
+            var claim = await AcquireAsync(tableClient, key, id);
+            try
+            {
+                string documentKey = key + "-" + Hash(id);
+                string fingerprint = Hash(document.GetRawText());
+                TableEntity previous = null;
+                try
+                {
+                    previous = (await tableClient.GetEntityAsync<TableEntity>("OrcasiteDocument", documentKey)).Value;
+                }
+                catch (RequestFailedException ex) when (ex.Status == 404)
+                {
+                }
+
+                if (previous != null && previous.GetString("Fingerprint") == fingerprint)
+                {
+                    return true;
+                }
+
+                bool reviewed = document.TryGetProperty("reviewed", out var value) && value.ValueKind == JsonValueKind.True;
+                bool post = claim.GetBoolean("HasPost") != true || previous != null || reviewed;
+                if (post && !await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId")))
+                {
+                    return false;
+                }
+                if (post)
+                {
+                    claim["HasPost"] = true;
+                    await SaveAsync(tableClient, claim);
+                }
+
+                var marker = new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint };
+                await SaveAsync(tableClient, marker);
+                return true;
+            }
+            finally
+            {
+                claim["State"] = "Ready";
+                await SaveAsync(tableClient, claim);
+            }
+        }
+
+        // Atomically acquire a detection's claim or wait for the current post to finish.
+        private static async Task<TableEntity> AcquireAsync(TableClient tableClient, string key, string id)
+        {
+            var claim = new TableEntity("OrcasiteDetection", key)
+            {
+                ["DetectionId"] = id,
+                ["State"] = "Pending",
+                ["HasPost"] = false
+            };
+            try
+            {
+                await tableClient.AddEntityAsync(claim);
+                return claim;
+            }
+            catch (RequestFailedException ex) when (ex.Status == 409)
+            {
+            }
+
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                claim = (await tableClient.GetEntityAsync<TableEntity>("OrcasiteDetection", key)).Value;
+                if (claim.GetString("State") == "Ready")
+                {
+                    claim["State"] = "Pending";
+                    try
+                    {
+                        await tableClient.UpdateEntityAsync(claim, claim.ETag, TableUpdateMode.Replace);
+                        return claim;
+                    }
+                    catch (RequestFailedException ex) when (ex.Status == 412)
+                    {
+                        continue;
+                    }
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1));
+            }
+            throw new InvalidOperationException("Orcasite detection claim is still pending; retry the batch.");
+        }
+
+        // Complete state writes before processing another report for the same detection.
+        private async Task SaveAsync(TableClient tableClient, TableEntity entity)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await tableClient.UpsertEntityAsync(entity, TableUpdateMode.Replace);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to persist Orcasite detection state");
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
+                }
+            }
+        }
+
+        // Hash arbitrary document identifiers and content for safe table keys and comparisons.
+        private static string Hash(string value) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
         int _successfulRuns = 0;
         public int SuccessfulRuns => _successfulRuns;
 
         [Function("PostToOrcasite")]
+        [FixedDelayRetry(-1, "00:00:10")]
         public async Task Run(
             [CosmosDBTrigger(
                 databaseName: "predictions",
@@ -67,7 +185,8 @@ namespace NotificationSystem
                 Connection = "aifororcasmetadatastore_DOCUMENTDB",
                 LeaseContainerName = "leases",
                 LeaseContainerPrefix = "orcasite",
-                CreateLeaseContainerIfNotExists = true)] IReadOnlyList<JsonElement> input)
+                CreateLeaseContainerIfNotExists = true)] IReadOnlyList<JsonElement> input,
+            [TableInput("EmailList", Connection = "OrcaNotificationStorageSetting")] TableClient tableClient)
         {
             await _helper.InitializeAsync(_configuration);
 
@@ -75,10 +194,14 @@ namespace NotificationSystem
             // incorrect timestamps, so correct for that here.
             IReadOnlyList<JsonElement> correctedInput = await _helper.FixTimestampsAsync(input);
 
-            bool ok = await ProcessDocumentsAsync(correctedInput);
+            bool ok = await ProcessDocumentsAsync(correctedInput, tableClient);
             if (ok)
             {
                 Interlocked.Increment(ref _successfulRuns);
+            }
+            else
+            {
+                throw new InvalidOperationException("Failed to post a detection to Orcasite.");
             }
         }
     }

@@ -463,16 +463,12 @@ namespace NotificationSystem.Models
         /// </summary>
         /// <param name="json">Machine detection</param>
         /// <returns>true on success, false on failure</returns>
-        public async Task<bool> PostDetectionAsync(string json)
+        public async Task<bool> PostDetectionAsync(string json, string idempotencyKey = null)
         {
             if (!ParseMachineDetection(json, out var id, out var timestamp, out var feedId, out var comments))
             {
                 return false;
             }
-
-            // We assume that the Azure function lease mechanism ensures that each
-            // detection is processed only once, so we don't need to check for duplicates.
-            // We also assume that the Orcasite API will reject duplicates if they do occur.
 
             // Compose a detection post.
             JsonObject newDetection = new JsonObject
@@ -485,7 +481,7 @@ namespace NotificationSystem.Models
                         ["description"] = JsonValue.Create(comments),
                         ["feed_id"] = JsonValue.Create(feedId),
                         ["timestamp"] = JsonValue.Create(timestamp),
-                        ["idempotency_key"] = JsonValue.Create(id),
+                        ["idempotency_key"] = JsonValue.Create(idempotencyKey ?? id),
 
                         // "source": "machine" is implied by a POST.
                         //
