@@ -1,3 +1,4 @@
+using Azure;
 using Azure.Data.Tables;
 using ComposableAsync;
 using Microsoft.Azure.Functions.Worker;
@@ -8,6 +9,10 @@ using NotificationSystem.Utilities;
 using RateLimiter;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -25,7 +30,11 @@ namespace NotificationSystem
             _emailService = emailService;
         }
 
+        /// <summary>
+        /// Sends moderator notifications once per detection minute and location.
+        /// </summary>
         public async Task ProcessDocumentsAsync(
+            TableClient tableClient,
             IReadOnlyList<JsonElement> input,
             IEnumerable<ModeratorEmailEntity> emailEntities)
         {
@@ -35,44 +44,61 @@ namespace NotificationSystem
                 return;
             }
 
-            var newDocumentCreated = false;
-            DateTime? documentTimeStamp = null;
-            string location = null;
-            string comments = null;
-
-            foreach (var document in input)
+            var recipients = emailEntities.ToList();
+            if (recipients.Count == 0)
             {
-                if (!document.TryGetProperty("reviewed", out JsonElement reviewed) ||
-                    reviewed.ValueKind != JsonValueKind.True)
-                {
-                    newDocumentCreated = true;
-                    documentTimeStamp = document.GetProperty("timestamp").GetDateTime();
-                    location = document.GetProperty("location").GetProperty("name").GetString();
-                    comments = document.TryGetProperty("comments", out var commentsElement) &&
-                        commentsElement.ValueKind == JsonValueKind.String
-                        ? commentsElement.GetString()
-                        : null;
-                }
-            }
-
-            if (!newDocumentCreated)
-            {
-                _logger.LogInformation("No unreviewed records");
                 return;
             }
 
-            string category = EmailTemplate.GetCategory(comments);
-            string body = EmailTemplate.GetModeratorEmailBody(documentTimeStamp, category, location);
-
+            var notifiedMinutes = new HashSet<string>();
             var timeConstraint = TimeLimiter.GetFromMaxCountByInterval(SendRate, TimeSpan.FromSeconds(1));
-            _logger.LogInformation("Retrieving email list and sending notifications");
-            foreach (var emailEntity in emailEntities)
+            foreach (var document in input)
             {
-                await timeConstraint;
+                if (document.TryGetProperty("reviewed", out JsonElement reviewed) &&
+                    reviewed.ValueKind == JsonValueKind.True)
+                {
+                    continue;
+                }
+
+                DateTime documentTimeStamp = document.GetProperty("timestamp").GetDateTimeOffset().UtcDateTime;
+                string location = document.GetProperty("location").GetProperty("name").GetString();
+                string minute = documentTimeStamp.ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture);
+                string locationKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(location ?? string.Empty)));
+                string notificationKey = $"{minute}-{locationKey}";
+
+                if (!notifiedMinutes.Add(notificationKey))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await tableClient.GetEntityAsync<TableEntity>("ModeratorNotification", notificationKey);
+                    continue;
+                }
+                catch (RequestFailedException ex) when (ex.Status == 404)
+                {
+                    // This minute and location have not been notified yet.
+                }
+
+                string comments = document.TryGetProperty("comments", out var commentsElement) &&
+                    commentsElement.ValueKind == JsonValueKind.String
+                    ? commentsElement.GetString()
+                    : null;
+                string category = EmailTemplate.GetCategory(comments);
+                string body = EmailTemplate.GetModeratorEmailBody(documentTimeStamp, category, location);
                 string emailSubject = EmailTemplate.GetModeratorEmailSubject(category, location);
-                var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
-                    emailEntity.Email, emailSubject, body);
-                await _emailService.SendEmailAsync(email);
+
+                _logger.LogInformation("Retrieving email list and sending notifications");
+                foreach (var emailEntity in recipients)
+                {
+                    await timeConstraint;
+                    var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
+                        emailEntity.Email, emailSubject, body);
+                    await _emailService.SendEmailAsync(email);
+                }
+
+                await tableClient.UpsertEntityAsync(new TableEntity("ModeratorNotification", notificationKey));
             }
         }
 
@@ -94,7 +120,7 @@ namespace NotificationSystem
             }
 
             var emailEntities = await EmailHelpers.GetEmailEntitiesAsync<ModeratorEmailEntity>(tableClient, "Moderator");
-            await ProcessDocumentsAsync(input, emailEntities);
+            await ProcessDocumentsAsync(tableClient, input, emailEntities);
         }
     }
 }
