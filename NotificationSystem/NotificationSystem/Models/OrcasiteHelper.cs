@@ -4,7 +4,6 @@ using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
-using NotificationSystem.Utilities;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -456,7 +455,6 @@ namespace NotificationSystem.Models
             {
                 commentsString = comments.ValueKind == JsonValueKind.String ? comments.GetString() : null;
             }
-            idString = "orcahello-" + DetectionIdentity.Create(machineDetection);
             return true;
         }
 
@@ -472,7 +470,9 @@ namespace NotificationSystem.Models
                 return false;
             }
 
-            // Orcasite upserts by idempotency key, including across concurrent batches.
+            // We assume that the Azure function lease mechanism ensures that each
+            // detection is processed only once, so we don't need to check for duplicates.
+            // We also assume that the Orcasite API will reject duplicates if they do occur.
 
             // Compose a detection post.
             JsonObject newDetection = new JsonObject

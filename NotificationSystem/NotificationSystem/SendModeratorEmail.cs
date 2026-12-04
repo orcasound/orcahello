@@ -104,7 +104,7 @@ namespace NotificationSystem
                         throw;
                     }
                     notification["State"] = "Sent";
-                    await tableClient.UpsertEntityAsync(notification, TableUpdateMode.Replace);
+                    await MarkSentAsync(tableClient, notification);
                 }
             }
         }
@@ -161,6 +161,24 @@ namespace NotificationSystem
                 catch (Exception cleanupError)
                 {
                     _logger.LogError(cleanupError, "Failed to release notification claim after delivery error: {DeliveryError}", deliveryError.Message);
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
+                }
+            }
+        }
+
+        // Keep retrying the state update without sending a second email.
+        private async Task MarkSentAsync(TableClient tableClient, TableEntity notification)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await tableClient.UpsertEntityAsync(notification, TableUpdateMode.Replace);
+                    return;
+                }
+                catch (Exception error)
+                {
+                    _logger.LogError(error, "Failed to record successful moderator email delivery");
                     await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
                 }
             }

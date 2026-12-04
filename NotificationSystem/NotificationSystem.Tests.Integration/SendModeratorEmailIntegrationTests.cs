@@ -441,6 +441,33 @@ namespace NotificationSystem.Tests.Integration
                 }
             }
 
+            // A transient failure recording success must not resend the email.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RetriesRecordingSuccess()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(markSentFailures: 1);
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
+                    }) };
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
             // Retrying a failed recipient must not resend to a successful recipient.
             [Fact]
             public async Task ProcessDocumentsAsync_RetriesOnlyFailedRecipients()
@@ -487,7 +514,7 @@ namespace NotificationSystem.Tests.Integration
             }
 
             // Simulates persisted notification records without contacting Azure Table Storage.
-            private static Mock<TableClient> CreateTableClientMock(int cleanupFailures = 0)
+            private static Mock<TableClient> CreateTableClientMock(int cleanupFailures = 0, int markSentFailures = 0)
             {
                 var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
@@ -534,6 +561,10 @@ namespace NotificationSystem.Tests.Integration
                     It.IsAny<TableEntity>(), TableUpdateMode.Replace, default))
                     .ReturnsAsync((TableEntity entity, TableUpdateMode mode, CancellationToken token) =>
                     {
+                        if (markSentFailures-- > 0)
+                        {
+                            throw new RequestFailedException(503, "Storage unavailable");
+                        }
                         notifications[entity.RowKey] = entity;
                         return Mock.Of<Response>();
                     });
