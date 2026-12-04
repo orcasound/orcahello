@@ -15,6 +15,9 @@ One Azure Function is used to notify the [Orcasite JSON API](https://live.orcaso
 - A change in the Cosmos DB metadata store triggers the PostToOrcasite function
 - The Orcasite feeds API is used to map an OrcaHello location id to an Orcasite feed id
 - The function then calls the Orcasite Detection API to post a detection to Orcasite
+- The first document for an exact UTC timestamp and location supplies the Orcasite idempotency key. Claims and per-document fingerprints in the `EmailList` table (`OrcasiteDetection` and `OrcasiteDocument` partitions) suppress duplicate model reports across batches; subsequent changes are posted to that same Orcasite record. A first-seen reviewed report is also posted as an update. Moderation comments are retained when a different unreviewed document changes. When Cosmos `_ts` values are present, versions are compared per document, and skipped older snapshots do not replace the latest fingerprint (updates in the same second cannot be ordered this way). The backfill tool uses the same table and requires `OrcaNotificationStorageSetting`.
+- Orcasite claims have a five-minute lease and can be atomically reacquired after a process interruption, retaining the original idempotency key and completed-post state. State writes check ownership and ETags so a delayed release cannot unlock another writer's claim. Existing Orcasite records are not automatically merged or migrated. If a post succeeded before the interruption but its fingerprint was not saved, retrying it can repeat the Orcasite upsert and its side effects.
+- Orcasite skips invalid/unsupported inputs and permanent API rejections, while retryable delivery failures fail the trigger.
 
 ### Update email list
 
@@ -63,6 +66,8 @@ In the moderators flow:
 - A change in the Cosmos DB metadata store triggers the SendModeratorEmail function
 - If there is a newly detected orca call that requires a moderator to validate, the function fetches the relevant email list
 - The function then calls AWS Simple Email Service to send emails to moderators
+- Notifications are sent once per moderator, exact UTC detection timestamp, and location, regardless of which model reported the detection. Location IDs are used when present; legacy records fall back to a case-insensitive location name. Atomic claims in the existing `EmailList` table under the `ModeratorNotification` partition suppress duplicates across concurrent batches. Failed sends try to persist a `Retryable` claim before propagating the original delivery failure, allowing a later invocation to retry delivery. Successful sends retry recording their status without resending. Successful claims are retained. The change to location IDs and exact timestamps does not match claims written by older versions.
+- Pending moderator claims have a five-minute lease. An expired pending claim is quarantined as `Abandoned`, not resent automatically, because delivery may have happened before a process interruption; later recipients in the same batch can still proceed. Investigate delivery before manually resetting an abandoned `ModeratorNotification` row. If storage cannot persist a known failed delivery as `Retryable`, the claim remains pending and is eventually quarantined for manual reconciliation. Transient storage retries are limited to five attempts; permanent failures are logged without replacing the original delivery error. The trigger processes other recipients and detections before failing the batch.
 
 In the subscribers flow:
 

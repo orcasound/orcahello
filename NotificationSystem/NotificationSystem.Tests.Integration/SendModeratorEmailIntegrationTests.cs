@@ -1,4 +1,9 @@
 using Amazon.SimpleEmail.Model;
+using Azure;
+using Azure.Data.Tables;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Moq;
 using NotificationSystem.Models;
@@ -36,7 +41,7 @@ namespace NotificationSystem.Tests.Integration
                 };
                 var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
 
-                await function.ProcessDocumentsAsync(input, recipients);
+                await function.ProcessDocumentsAsync(CreateTableClientMock().Object, input, recipients);
 
                 emailServiceMock.Verify(
                     x => x.SendEmailAsync(It.Is<SendEmailRequest>(request =>
@@ -78,7 +83,7 @@ namespace NotificationSystem.Tests.Integration
                 };
                 var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
 
-                await function.ProcessDocumentsAsync(input, recipients);
+                await function.ProcessDocumentsAsync(CreateTableClientMock().Object, input, recipients);
 
                 emailServiceMock.Verify(
                     x => x.SendEmailAsync(It.Is<SendEmailRequest>(request =>
@@ -115,7 +120,7 @@ namespace NotificationSystem.Tests.Integration
             };
             var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
 
-            await function.ProcessDocumentsAsync(input, recipients);
+            await function.ProcessDocumentsAsync(CreateTableClientMock().Object, input, recipients);
 
             emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Never);
         }
@@ -145,7 +150,7 @@ namespace NotificationSystem.Tests.Integration
                 };
                 var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
 
-                await function.ProcessDocumentsAsync(input, recipients);
+                await function.ProcessDocumentsAsync(CreateTableClientMock().Object, input, recipients);
 
                 emailServiceMock.Verify(
                     x => x.SendEmailAsync(It.Is<SendEmailRequest>(request =>
@@ -159,5 +164,666 @@ namespace NotificationSystem.Tests.Integration
                 Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
             }
         }
+
+            // Verifies that duplicate detections are suppressed without dropping distinct times or locations.
+            [Theory]
+            [InlineData(0, "MaST Center", 1)]
+            [InlineData(45, "MaST Center", 2)]
+            [InlineData(86400, "MaST Center", 2)]
+            [InlineData(0, "Bush Point", 2)]
+            public async Task ProcessDocumentsAsync_DeduplicatesByTimeAndLocation(
+                int secondsLater, string secondLocation, int expectedNotifications)
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+
+                try
+                {
+                    var emailServiceMock = new Mock<IEmailService>();
+                    emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .Returns(Task.CompletedTask);
+                    var logger = Mock.Of<ILogger<SendModeratorEmail>>();
+                    var tableClientMock = CreateTableClientMock();
+                    var timestamp = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+                    var input = new List<JsonElement>
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp,
+                            location = new { name = "MaST Center" },
+                            comments = "AI: OrcaHello"
+                        }),
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            timestamp = timestamp.AddSeconds(secondsLater),
+                            location = new { name = secondLocation },
+                            comments = "AI: PODS-AI"
+                        })
+                    };
+                    var recipients = new List<ModeratorEmailEntity>
+                    {
+                        new("first@example.com"), new("second@example.com")
+                    };
+                    var function = new SendModeratorEmail(logger, emailServiceMock.Object);
+
+                    await function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+
+                    foreach (var recipient in recipients)
+                    {
+                        emailServiceMock.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                            request => request.Destination.ToAddresses.Contains(recipient.Email))),
+                            Times.Exactly(expectedNotifications));
+                    }
+
+                    // A new function instance must also suppress duplicates arriving in later batches.
+                    var nextFunction = new SendModeratorEmail(logger, emailServiceMock.Object);
+                    await nextFunction.ProcessDocumentsAsync(tableClientMock.Object, input.AsEnumerable().Reverse().ToList(), recipients);
+
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()),
+                        Times.Exactly(expectedNotifications * recipients.Count));
+                    tableClientMock.Verify(x => x.DeleteEntityAsync(
+                        It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ETag>(), default), Times.Never);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Failed sends and reviewed-only batches must not prevent a later notification.
+            [Theory]
+            [InlineData(true)]
+            [InlineData(false)]
+            public async Task ProcessDocumentsAsync_DoesNotSuppressUnsentNotifications(bool reviewed)
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+
+                try
+                {
+                    var emailServiceMock = new Mock<IEmailService>();
+                    emailServiceMock.SetupSequence(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .ThrowsAsync(new InvalidOperationException("Email delivery failed."))
+                        .Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), emailServiceMock.Object);
+                    var tableClientMock = CreateTableClientMock();
+                    var timestamp = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+                    var input = new List<JsonElement>
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed,
+                            timestamp,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
+
+                    if (reviewed)
+                    {
+                        await function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+                        emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Never);
+                    }
+                    else
+                    {
+                        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                            function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients));
+                    }
+
+                    tableClientMock.Verify(x => x.UpdateEntityAsync(
+                        It.Is<TableEntity>(entity => entity.GetString("State") == "Retryable"),
+                        It.IsAny<ETag>(), TableUpdateMode.Replace, default),
+                        reviewed ? Times.Never : Times.Once);
+                    emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .Returns(Task.CompletedTask);
+                    input[0] = JsonSerializer.SerializeToElement(new
+                    {
+                        reviewed = false,
+                        timestamp,
+                        location = new { name = "MaST Center" }
+                    });
+
+                    await function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()),
+                        Times.Exactly(reviewed ? 1 : 2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Overlapping invocations must not both send the same notification.
+            [Fact]
+            public async Task ProcessDocumentsAsync_SuppressesConcurrentDuplicates()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                try
+                {
+                    var emailServiceMock = new Mock<IEmailService>();
+                    emailServiceMock.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .Returns(() =>
+                        {
+                            sending.TrySetResult();
+                            return release.Task;
+                        });
+                    var logger = Mock.Of<ILogger<SendModeratorEmail>>();
+                    var tableClientMock = CreateTableClientMock();
+                    var input = new List<JsonElement>
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    var recipients = new List<ModeratorEmailEntity> { new("moderator@example.com") };
+                    var first = new SendModeratorEmail(logger, emailServiceMock.Object);
+                    var second = new SendModeratorEmail(logger, emailServiceMock.Object);
+                    var firstSend = first.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+                    await sending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    var secondSend = second.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+                    release.TrySetResult();
+                    await firstSend;
+                    await secondSend.WaitAsync(TimeSpan.FromSeconds(5));
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    release.TrySetResult();
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // A concurrent invocation must retry after the first delivery fails.
+            [Fact]
+            public async Task ProcessDocumentsAsync_ConcurrentFailureReleasesClaim()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    int attempts = 0;
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(async () =>
+                    {
+                        if (Interlocked.Increment(ref attempts) == 1)
+                        {
+                            sending.SetResult();
+                            await release.Task;
+                            throw new InvalidOperationException("Delivery failed.");
+                        }
+                    });
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock();
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { id = "hydrophone", name = "MaST Center" }
+                    }) };
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    var first = function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    await sending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    var second = function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    release.SetResult();
+                    await Assert.ThrowsAsync<InvalidOperationException>(() => first);
+                    await second.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(2, attempts);
+                }
+                finally
+                {
+                    release.TrySetResult();
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Location IDs remain stable when display names differ across models.
+            [Fact]
+            public async Task ProcessDocumentsAsync_UsesLocationIdInsteadOfName()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock();
+                    var timestamp = DateTime.UtcNow;
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    var first = JsonSerializer.SerializeToElement(new { timestamp, location = new { id = "one", name = "Old name" } });
+                    var duplicate = JsonSerializer.SerializeToElement(new { timestamp, location = new { id = "one", name = "New name" } });
+                    var other = JsonSerializer.SerializeToElement(new { timestamp, location = new { id = "two", name = "Old name" } });
+                    await function.ProcessDocumentsAsync(table.Object, new[] { first }, recipients);
+                    await function.ProcessDocumentsAsync(table.Object, new[] { duplicate, other }, recipients);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Exactly(2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Cleanup retries transient storage failures and preserves the delivery exception.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RetriesClaimCleanup()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.SetupSequence(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .ThrowsAsync(new InvalidOperationException("Delivery failed."))
+                        .Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(retryableStateFailures: 1);
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
+                    }) };
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(table.Object, input, recipients));
+                    Assert.Equal("Delivery failed.", error.Message);
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Exactly(2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // A transient failure recording success must not resend the email.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RetriesRecordingSuccess()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(markSentFailures: 1);
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
+                    }) };
+                    var recipients = new[] { new ModeratorEmailEntity("moderator@example.com") };
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                    table.Verify(x => x.UpdateEntityAsync(
+                        It.IsAny<TableEntity>(), It.IsAny<ETag>(), TableUpdateMode.Replace, default), Times.Exactly(2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Retrying a failed recipient must not resend to a successful recipient.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RetriesOnlyFailedRecipients()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+
+                try
+                {
+                    var emailServiceMock = new Mock<IEmailService>();
+                    emailServiceMock.SetupSequence(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .Returns(Task.CompletedTask)
+                        .ThrowsAsync(new InvalidOperationException("Email delivery failed."))
+                        .Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), emailServiceMock.Object);
+                    var tableClientMock = CreateTableClientMock();
+                    var input = new List<JsonElement>
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    var recipients = new List<ModeratorEmailEntity>
+                    {
+                        new("first@example.com"), new("second@example.com")
+                    };
+
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients));
+                    await function.ProcessDocumentsAsync(tableClientMock.Object, input, recipients);
+
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("first@example.com"))), Times.Once);
+                    emailServiceMock.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("second@example.com"))), Times.Exactly(2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // An expired pending claim is quarantined so later recipients are not blocked or resent.
+            [Fact]
+            public async Task ProcessDocumentsAsync_QuarantinesAbandonedClaimAndContinuesRecipients()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(abandonedEmail: "first@example.com");
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    var recipients = new[]
+                    {
+                        new ModeratorEmailEntity("first@example.com"),
+                        new ModeratorEmailEntity("second@example.com")
+                    };
+
+                    await function.ProcessDocumentsAsync(table.Object, input, recipients);
+
+                    email.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("first@example.com"))), Times.Never);
+                    email.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("second@example.com"))), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Permanent cleanup failures do not replace the original email delivery error.
+            [Fact]
+            public async Task ProcessDocumentsAsync_PreservesDeliveryErrorWhenCleanupIsPermanentlyRejected()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()))
+                        .ThrowsAsync(new InvalidOperationException("Delivery failed."));
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(permanentRetryableStateFailures: 1);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+
+                    var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(
+                            table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") }));
+                    Assert.Equal("Delivery failed.", error.Message);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // A stale sender cannot overwrite a claim acquired after the email was delivered.
+            [Fact]
+            public async Task ProcessDocumentsAsync_DoesNotOverwriteReacquiredClaimAfterDelivery()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(loseOwnershipOnMarkSent: true);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    const string recipient = "moderator@example.com";
+                    await function.ProcessDocumentsAsync(
+                        table.Object, input, new[] { new ModeratorEmailEntity(recipient) });
+
+                    var claim = Assert.IsType<TableEntity>(
+                        Mock.Get(table.Object).Invocations.First(x => x.Method.Name == "AddEntityAsync").Arguments[0]);
+                    var current = (await table.Object.GetEntityAsync<TableEntity>(
+                        claim.PartitionKey, claim.RowKey)).Value;
+                    Assert.Equal("replacement-owner", current.GetString("Owner"));
+                    Assert.Equal("Pending", current.GetString("State"));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // A conflict after a committed claim insert belongs to the same sending invocation.
+            [Fact]
+            public async Task ProcessDocumentsAsync_RecoversClaimAfterInsertResponseIsLost()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(loseFirstAddResponse: true);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+                    await function.ProcessDocumentsAsync(
+                        table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") });
+
+                    var claim = Assert.IsType<TableEntity>(
+                        Mock.Get(table.Object).Invocations.First(x => x.Method.Name == "AddEntityAsync").Arguments[0]);
+                    var current = (await table.Object.GetEntityAsync<TableEntity>(
+                        claim.PartitionKey, claim.RowKey)).Value;
+                    Assert.Equal("Sent", current.GetString("State"));
+                    Assert.Equal(claim.GetString("Owner"), current.GetString("Owner"));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // An unresolved claim owned by another invocation must fail the batch for retry.
+            [Fact]
+            public async Task ProcessDocumentsAsync_UnresolvedForeignClaimFailsBatch()
+            {
+                string? previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(foreignPendingClaim: true);
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new
+                        {
+                            reviewed = false,
+                            timestamp = DateTime.UtcNow,
+                            location = new { name = "MaST Center" }
+                        })
+                    };
+
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(
+                            table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") })
+                            .WaitAsync(TimeSpan.FromSeconds(10)));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Never);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Simulates persisted notification records without contacting Azure Table Storage.
+            private static Mock<TableClient> CreateTableClientMock(
+                int retryableStateFailures = 0,
+                int markSentFailures = 0,
+                int permanentRetryableStateFailures = 0,
+                string? abandonedEmail = null,
+                bool loseOwnershipOnMarkSent = false,
+                bool loseFirstAddResponse = false,
+                bool foreignPendingClaim = false)
+            {
+                var notifications = new ConcurrentDictionary<string, TableEntity>();
+                var tableClientMock = new Mock<TableClient>();
+                string? abandonedRowKeySuffix = abandonedEmail == null
+                    ? null
+                    : "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(abandonedEmail)));
+                bool abandonedClaimSeeded = false;
+                static TableEntity Copy(TableEntity source)
+                {
+                    var copy = new TableEntity(source.PartitionKey, source.RowKey) { ETag = source.ETag };
+                    foreach (var property in source)
+                    {
+                        if (property.Key != "PartitionKey" && property.Key != "RowKey" && property.Key != "Timestamp")
+                        {
+                            copy[property.Key] = property.Value;
+                        }
+                    }
+                    return copy;
+                }
+                tableClientMock.Setup(x => x.AddEntityAsync(It.IsAny<TableEntity>(), default))
+                    .ReturnsAsync((TableEntity entity, CancellationToken token) =>
+                    {
+                        if (!abandonedClaimSeeded &&
+                            abandonedRowKeySuffix != null &&
+                            entity.RowKey.EndsWith(abandonedRowKeySuffix, StringComparison.Ordinal))
+                        {
+                            var abandoned = Copy(entity);
+                            abandoned["State"] = "Pending";
+                            abandoned["Owner"] = "interrupted-owner";
+                            abandoned["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(-1);
+                            abandoned.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                            notifications.TryAdd(entity.RowKey, abandoned);
+                            abandonedClaimSeeded = true;
+                        }
+                        if (foreignPendingClaim)
+                        {
+                            var foreign = Copy(entity);
+                            foreign["State"] = "Pending";
+                            foreign["Owner"] = "foreign-owner";
+                            foreign["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(5);
+                            foreign.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                            notifications.TryAdd(entity.RowKey, foreign);
+                            foreignPendingClaim = false;
+                            throw new RequestFailedException(409, "Conflict");
+                        }
+                        if (loseFirstAddResponse)
+                        {
+                            var committed = Copy(entity);
+                            committed.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                            notifications.TryAdd(entity.RowKey, committed);
+                            entity.ETag = committed.ETag;
+                            loseFirstAddResponse = false;
+                            throw new RequestFailedException(409, "Conflict after committed insert");
+                        }
+                        var stored = Copy(entity);
+                        stored.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                        if (!notifications.TryAdd(entity.RowKey, stored))
+                        {
+                            throw new RequestFailedException(409, "Conflict");
+                        }
+                        entity.ETag = stored.ETag;
+                        return Mock.Of<Response>();
+                    });
+                tableClientMock.Setup(x => x.GetEntityAsync<TableEntity>(
+                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), default))
+                    .ReturnsAsync((string partitionKey, string rowKey, IEnumerable<string> select, CancellationToken token) =>
+                    {
+                        if (!notifications.TryGetValue(rowKey, out var entity))
+                        {
+                            throw new RequestFailedException(404, "Not found");
+                        }
+                        return Response.FromValue(Copy(entity), Mock.Of<Response>());
+                    });
+                tableClientMock.Setup(x => x.UpdateEntityAsync(
+                    It.IsAny<TableEntity>(), It.IsAny<ETag>(), TableUpdateMode.Replace, default))
+                    .ReturnsAsync((TableEntity entity, ETag etag, TableUpdateMode mode, CancellationToken token) =>
+                    {
+                        if (entity.GetString("State") == "Retryable" && retryableStateFailures-- > 0)
+                        {
+                            throw new RequestFailedException(503, "Storage unavailable");
+                        }
+                        if (entity.GetString("State") == "Retryable" && permanentRetryableStateFailures-- > 0)
+                        {
+                            throw new RequestFailedException(403, "Forbidden");
+                        }
+                        if (entity.GetString("State") == "Sent" && markSentFailures-- > 0)
+                        {
+                            throw new RequestFailedException(503, "Storage unavailable");
+                        }
+                        if (loseOwnershipOnMarkSent && entity.GetString("State") == "Sent")
+                        {
+                            if (notifications.TryGetValue(entity.RowKey, out var pendingClaim))
+                            {
+                                var replacement = Copy(pendingClaim);
+                                replacement["Owner"] = "replacement-owner";
+                                replacement.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                                notifications[entity.RowKey] = replacement;
+                            }
+                            loseOwnershipOnMarkSent = false;
+                            throw new RequestFailedException(412, "Precondition failed");
+                        }
+                        if (!notifications.TryGetValue(entity.RowKey, out var current) || current.ETag != etag)
+                        {
+                            throw new RequestFailedException(412, "Precondition failed");
+                        }
+                        var stored = Copy(entity);
+                        stored.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                        notifications[entity.RowKey] = stored;
+                        entity.ETag = stored.ETag;
+                        return Mock.Of<Response>();
+                    });
+                return tableClientMock;
+            }
     }
 }
