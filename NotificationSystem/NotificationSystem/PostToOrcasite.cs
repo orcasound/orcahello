@@ -23,6 +23,8 @@ namespace NotificationSystem
         private readonly ILogger _logger;
         private readonly IConfiguration _configuration;
         const int SendRate = 14; // Max 14 posts per second.
+        private static readonly TimeSpan ClaimLeaseDuration = TimeSpan.FromMinutes(5);
+        private const int StorageRetryAttempts = 5;
 
         public PostToOrcasite(OrcasiteHelper helper, ILogger<PostToOrcasite> logger, IConfiguration configuration)
         {
@@ -64,13 +66,22 @@ namespace NotificationSystem
         // Serialize reports for one detection while retaining the first document's Orcasite key.
         private async Task<bool> PostOnceAsync(TableClient tableClient, JsonElement document)
         {
-            string id = document.GetProperty("id").GetString();
-            if (string.IsNullOrEmpty(id))
+            if (document.ValueKind != JsonValueKind.Object ||
+                !document.TryGetProperty("id", out var idElement) ||
+                idElement.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(idElement.GetString()))
             {
-                throw new InvalidOperationException("Detection ID is required.");
+                _logger.LogError("Skipping Orcasite document with a missing or invalid ID.");
+                return true;
             }
-            string key = DetectionIdentity.Create(document);
+            string id = idElement.GetString();
+            if (!DetectionIdentity.TryCreate(document, out string key))
+            {
+                _logger.LogError("Skipping Orcasite document with a missing or invalid timestamp or location.");
+                return true;
+            }
             var claim = await AcquireAsync(tableClient, key, id);
+            string owner = claim.GetString("Owner");
             try
             {
                 string documentKey = key + "-" + Hash(id);
@@ -93,26 +104,29 @@ namespace NotificationSystem
                 bool hasVersion = document.TryGetProperty("_ts", out var versionElement) && versionElement.ValueKind == JsonValueKind.Number &&
                     versionElement.TryGetInt64(out _);
                 long version = hasVersion ? versionElement.GetInt64() : 0;
-                if (hasVersion && claim.GetInt64("LatestVersion") is long latestVersion && version < latestVersion)
+                if (hasVersion && previous != null &&
+                    previous.TryGetValue("Version", out var previousVersionValue) &&
+                    previousVersionValue is long previousVersion &&
+                    version < previousVersion)
                 {
-                    await SaveAsync(tableClient, new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint });
                     return true;
                 }
                 bool post = claim.GetBoolean("HasPost") != true || previous != null || reviewed;
                 string reviewedId = claim.GetString("ReviewedId");
                 bool preserveDescription = !reviewed && reviewedId != null && reviewedId != id;
-                if (post && !await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId"),
-                    preserveDescription, claim.GetString("ReviewedComments")))
-                {
-                    return false;
-                }
+                OrcasitePostResult postResult = OrcasitePostResult.Succeeded;
                 if (post)
                 {
-                    claim["HasPost"] = true;
-                    if (hasVersion)
+                    postResult = await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId"),
+                        preserveDescription, claim.GetString("ReviewedComments"));
+                    if (postResult == OrcasitePostResult.RetryableFailure)
                     {
-                        claim["LatestVersion"] = version;
+                        return false;
                     }
+                }
+                if (post && postResult == OrcasitePostResult.Succeeded)
+                {
+                    claim["HasPost"] = true;
                     if (reviewed)
                     {
                         claim["ReviewedId"] = id;
@@ -126,33 +140,41 @@ namespace NotificationSystem
                         claim.Remove("ReviewedId");
                         claim.Remove("ReviewedComments");
                     }
-                    await SaveAsync(tableClient, claim);
+                    await UpdateOwnedClaimAsync(tableClient, claim, owner);
                 }
 
                 var marker = new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint };
-                await SaveAsync(tableClient, marker);
+                if (hasVersion)
+                {
+                    marker["Version"] = version;
+                }
+                await SaveMarkerAsync(tableClient, marker);
                 return true;
             }
             finally
             {
-                claim["State"] = "Ready";
-                await SaveAsync(tableClient, claim);
+                await ReleaseClaimAsync(tableClient, claim, owner);
             }
         }
 
-        // Atomically acquire a detection's claim or wait for the current post to finish.
+        /// <summary>
+        /// Atomically acquires a detection claim, taking over only a ready or expired claim.
+        /// </summary>
         private static async Task<TableEntity> AcquireAsync(TableClient tableClient, string key, string id)
         {
+            string owner = Guid.NewGuid().ToString();
             var claim = new TableEntity("OrcasiteDetection", key)
             {
                 ["DetectionId"] = id,
                 ["State"] = "Pending",
-                ["HasPost"] = false
+                ["HasPost"] = false,
+                ["Owner"] = owner,
+                ["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration)
             };
             try
             {
                 await tableClient.AddEntityAsync(claim);
-                return claim;
+                return (await tableClient.GetEntityAsync<TableEntity>(claim.PartitionKey, claim.RowKey)).Value;
             }
             catch (RequestFailedException ex) when (ex.Status == 409)
             {
@@ -161,16 +183,31 @@ namespace NotificationSystem
             for (int attempt = 0; attempt < 30; attempt++)
             {
                 claim = (await tableClient.GetEntityAsync<TableEntity>("OrcasiteDetection", key)).Value;
-                if (claim.GetString("State") == "Ready")
+                if (claim.GetString("Owner") == owner && claim.GetString("State") == "Pending")
+                {
+                    return claim;
+                }
+                if (claim.GetString("State") == "Ready" || IsLeaseExpired(claim))
                 {
                     claim["State"] = "Pending";
+                    claim["Owner"] = owner;
+                    claim["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration);
                     try
                     {
                         await tableClient.UpdateEntityAsync(claim, claim.ETag, TableUpdateMode.Replace);
-                        return claim;
+                        var acquired = (await tableClient.GetEntityAsync<TableEntity>(claim.PartitionKey, claim.RowKey)).Value;
+                        if (acquired.GetString("Owner") == owner && acquired.GetString("State") == "Pending")
+                        {
+                            return acquired;
+                        }
                     }
                     catch (RequestFailedException ex) when (ex.Status == 412)
                     {
+                        continue;
+                    }
+                    catch (RequestFailedException ex) when (TableStorageErrors.IsTransient(ex))
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 5)));
                         continue;
                     }
                 }
@@ -179,21 +216,116 @@ namespace NotificationSystem
             throw new InvalidOperationException("Orcasite detection claim is still pending; retry the batch.");
         }
 
-        // Complete state writes before processing another report for the same detection.
-        private async Task SaveAsync(TableClient tableClient, TableEntity entity)
+        /// <summary>
+        /// Checks whether a claim has no lease or its lease has expired.
+        /// </summary>
+        private static bool IsLeaseExpired(TableEntity entity) =>
+            !entity.TryGetValue("LeaseUntil", out var value) ||
+            value is not DateTimeOffset leaseUntil ||
+            leaseUntil <= DateTimeOffset.UtcNow;
+
+        /// <summary>
+        /// Persists claim state only while this invocation still owns the pending lease.
+        /// </summary>
+        private static async Task UpdateOwnedClaimAsync(TableClient tableClient, TableEntity claim, string owner)
         {
-            for (int attempt = 0; ; attempt++)
+            claim["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration);
+            for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
                 try
                 {
-                    await tableClient.UpsertEntityAsync(entity, TableUpdateMode.Replace);
+                    await tableClient.UpdateEntityAsync(claim, claim.ETag, TableUpdateMode.Replace);
+                    var current = (await tableClient.GetEntityAsync<TableEntity>(claim.PartitionKey, claim.RowKey)).Value;
+                    EnsureClaimOwner(current, owner);
+                    claim.ETag = current.ETag;
                     return;
                 }
-                catch (Exception ex)
+                catch (RequestFailedException ex) when (ex.Status == 412 || TableStorageErrors.IsTransient(ex))
                 {
-                    _logger.LogError(ex, "Failed to persist Orcasite detection state");
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
+                    var current = (await tableClient.GetEntityAsync<TableEntity>(claim.PartitionKey, claim.RowKey)).Value;
+                    EnsureClaimOwner(current, owner);
+                    claim.ETag = current.ETag;
+                    if (attempt + 1 == StorageRetryAttempts)
+                    {
+                        throw;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
                 }
+            }
+        }
+
+        /// <summary>
+        /// Releases a claim conditionally and never overwrites a claim acquired by another owner.
+        /// </summary>
+        private static async Task ReleaseClaimAsync(TableClient tableClient, TableEntity claim, string owner)
+        {
+            claim["State"] = "Ready";
+            claim.Remove("LeaseUntil");
+            for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
+            {
+                try
+                {
+                    await tableClient.UpdateEntityAsync(claim, claim.ETag, TableUpdateMode.Replace);
+                    return;
+                }
+                catch (RequestFailedException ex) when (ex.Status == 412 || TableStorageErrors.IsTransient(ex))
+                {
+                    TableEntity current;
+                    try
+                    {
+                        current = (await tableClient.GetEntityAsync<TableEntity>(claim.PartitionKey, claim.RowKey)).Value;
+                    }
+                    catch (RequestFailedException readError) when (readError.Status == 404)
+                    {
+                        return;
+                    }
+                    if (current.GetString("Owner") != owner || current.GetString("State") == "Ready")
+                    {
+                        return;
+                    }
+                    EnsureClaimOwner(current, owner);
+                    claim.ETag = current.ETag;
+                    if (attempt + 1 == StorageRetryAttempts)
+                    {
+                        throw;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
+                }
+            }
+        }
+
+        /// <summary>
+        /// Retries transient marker writes and lets permanent storage failures reach the trigger.
+        /// </summary>
+        private async Task SaveMarkerAsync(TableClient tableClient, TableEntity marker)
+        {
+            for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
+            {
+                try
+                {
+                    await tableClient.UpsertEntityAsync(marker, TableUpdateMode.Replace);
+                    return;
+                }
+                catch (RequestFailedException ex) when (TableStorageErrors.IsTransient(ex))
+                {
+                    if (attempt + 1 == StorageRetryAttempts)
+                    {
+                        throw;
+                    }
+                    _logger.LogWarning(ex, "Transient failure persisting Orcasite document state.");
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
+                }
+            }
+        }
+
+        /// <summary>
+        /// Throws when a claim is no longer owned by the invocation that acquired it.
+        /// </summary>
+        private static void EnsureClaimOwner(TableEntity claim, string owner)
+        {
+            if (claim.GetString("Owner") != owner || claim.GetString("State") != "Pending")
+            {
+                throw new InvalidOperationException("Orcasite detection claim ownership was lost.");
             }
         }
 

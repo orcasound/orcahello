@@ -129,7 +129,7 @@ namespace NotificationSystem.Models
                     }
                 }
             }
-            _initialized = true;
+            _initialized = _orcasiteFeedsArray != null;
         }
 
         private static IReadOnlyDictionary<string, string> GetLocationToHydrophoneIdMap(JsonElement feedsArray)
@@ -400,7 +400,21 @@ namespace NotificationSystem.Models
             feedId = null;
             commentsString = null;
 
-            JsonElement machineDetection = JsonDocument.Parse(json).RootElement;
+            JsonElement machineDetection;
+            try
+            {
+                machineDetection = JsonDocument.Parse(json).RootElement;
+            }
+            catch (JsonException)
+            {
+                _logger.LogError("Invalid detection JSON.");
+                return false;
+            }
+            if (machineDetection.ValueKind != JsonValueKind.Object)
+            {
+                _logger.LogError("Detection JSON must be an object.");
+                return false;
+            }
             if (!machineDetection.TryGetProperty("id", out var id))
             {
                 _logger.LogError($"Missing id in ExecuteTask result");
@@ -462,13 +476,18 @@ namespace NotificationSystem.Models
         /// Given a machine detection (in JSON), report it to Orcasite.
         /// </summary>
         /// <param name="json">Machine detection</param>
-        /// <returns>true on success, false on failure</returns>
-        public async Task<bool> PostDetectionAsync(
+        /// <returns>The outcome of posting or validating the detection.</returns>
+        public async Task<OrcasitePostResult> PostDetectionAsync(
             string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
         {
+            if (_orcasiteFeedsArray == null)
+            {
+                _logger.LogError("Orcasite feeds are unavailable.");
+                return OrcasitePostResult.RetryableFailure;
+            }
             if (!ParseMachineDetection(json, out var id, out var timestamp, out var feedId, out var comments))
             {
-                return false;
+                return OrcasitePostResult.PermanentFailure;
             }
             if (overrideDescription)
             {
@@ -518,11 +537,14 @@ namespace NotificationSystem.Models
             {
                 string message = await response.Content.ReadAsStringAsync();
                 _logger.LogError($"Error: {response.StatusCode} - {message}");
-                return false;
+                int statusCode = (int)response.StatusCode;
+                return statusCode is 408 or 429 || statusCode >= 500
+                    ? OrcasitePostResult.RetryableFailure
+                    : OrcasitePostResult.PermanentFailure;
             }
 
             _logger.LogInformation($"Detection for {timestamp} posted successfully!");
-            return true;
+            return OrcasitePostResult.Succeeded;
         }
 
         Dictionary<string, List<string>> _s3FoldersCache = new Dictionary<string, List<string>>();

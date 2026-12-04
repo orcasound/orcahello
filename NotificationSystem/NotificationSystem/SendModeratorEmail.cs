@@ -22,6 +22,8 @@ namespace NotificationSystem
         private readonly ILogger _logger;
         private readonly IEmailService _emailService;
         const int SendRate = 14;
+        private static readonly TimeSpan ClaimLeaseDuration = TimeSpan.FromMinutes(5);
+        private const int StorageRetryAttempts = 5;
 
         public SendModeratorEmail(ILogger<SendModeratorEmail> logger, IEmailService emailService)
         {
@@ -84,7 +86,8 @@ namespace NotificationSystem
                     var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}")
                     {
                         ["State"] = "Pending",
-                        ["Owner"] = Guid.NewGuid().ToString()
+                        ["Owner"] = Guid.NewGuid().ToString(),
+                        ["LeaseUntil"] = DateTimeOffset.UtcNow.Add(ClaimLeaseDuration)
                     };
                     if (!await TryClaimAsync(tableClient, notification))
                     {
@@ -109,14 +112,19 @@ namespace NotificationSystem
             }
         }
 
-        // Wait for an in-flight claim to complete or be released, rather than treating it as sent.
-        private static async Task<bool> TryClaimAsync(TableClient tableClient, TableEntity notification)
+        /// <summary>
+        /// Claims a notification or quarantines an expired claim without resending an uncertain email.
+        /// </summary>
+        private async Task<bool> TryClaimAsync(TableClient tableClient, TableEntity notification)
         {
-            for (int attempt = 0; attempt < 30; attempt++)
+            for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
                 try
                 {
                     await tableClient.AddEntityAsync(notification);
+                    var stored = (await tableClient.GetEntityAsync<TableEntity>(
+                        notification.PartitionKey, notification.RowKey)).Value;
+                    notification.ETag = stored.ETag;
                     return true;
                 }
                 catch (RequestFailedException ex) when (ex.Status == 409)
@@ -124,25 +132,79 @@ namespace NotificationSystem
                     try
                     {
                         var existing = await tableClient.GetEntityAsync<TableEntity>(notification.PartitionKey, notification.RowKey);
-                        if (!existing.Value.TryGetValue("State", out var state) || (string)state == "Sent")
+                        string state = existing.Value.GetString("State");
+                        if (state == "Sent")
                         {
                             return false;
                         }
+                        if (state == "Abandoned")
+                        {
+                            _logger.LogWarning(
+                                "Moderator notification claim {RowKey} is quarantined; reconcile delivery before resetting it.",
+                                notification.RowKey);
+                            return false;
+                        }
+                        if (state == "Pending" && !IsLeaseExpired(existing.Value))
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(1));
+                            continue;
+                        }
+                        if (state == "Pending")
+                        {
+                            existing.Value["State"] = "Abandoned";
+                            try
+                            {
+                                await tableClient.UpdateEntityAsync(
+                                    existing.Value, existing.Value.ETag, TableUpdateMode.Replace);
+                                _logger.LogWarning(
+                                    "Quarantined expired moderator notification claim {RowKey}; reconcile delivery before resetting it.",
+                                    notification.RowKey);
+                                return false;
+                            }
+                            catch (RequestFailedException updateError) when (
+                                updateError.Status == 412 || TableStorageErrors.IsTransient(updateError))
+                            {
+                                if (attempt + 1 == StorageRetryAttempts &&
+                                    TableStorageErrors.IsTransient(updateError))
+                                {
+                                    throw;
+                                }
+                            }
+                            continue;
+                        }
+                        return false;
                     }
                     catch (RequestFailedException readError) when (readError.Status == 404)
                     {
                         continue;
                     }
-                    await Task.Delay(TimeSpan.FromSeconds(1));
+                    catch (RequestFailedException readError) when (TableStorageErrors.IsTransient(readError))
+                    {
+                        if (attempt + 1 == StorageRetryAttempts)
+                        {
+                            throw;
+                        }
+                        await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
+                    }
                 }
             }
-            throw new InvalidOperationException("Notification claim is still pending; retry the batch.");
+            return false;
         }
 
-        // Retry transient cleanup failures without replacing the original delivery exception.
+        /// <summary>
+        /// Detects legacy or expired claims that no longer have an active owner.
+        /// </summary>
+        private static bool IsLeaseExpired(TableEntity entity) =>
+            !entity.TryGetValue("LeaseUntil", out var value) ||
+            value is not DateTimeOffset leaseUntil ||
+            leaseUntil <= DateTimeOffset.UtcNow;
+
+        /// <summary>
+        /// Retries transient cleanup failures without replacing the original delivery exception.
+        /// </summary>
         private async Task ReleaseClaimAsync(TableClient tableClient, TableEntity notification, Exception deliveryError)
         {
-            for (int attempt = 0; ; attempt++)
+            for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
                 try
                 {
@@ -158,28 +220,58 @@ namespace NotificationSystem
                 {
                     return;
                 }
-                catch (Exception cleanupError)
+                catch (RequestFailedException cleanupError) when (TableStorageErrors.IsTransient(cleanupError))
                 {
                     _logger.LogError(cleanupError, "Failed to release notification claim after delivery error: {DeliveryError}", deliveryError.Message);
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
+                    if (attempt + 1 == StorageRetryAttempts)
+                    {
+                        _logger.LogError("Exhausted retries releasing notification claim; it will be quarantined after its lease expires.");
+                        return;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
+                }
+                catch (RequestFailedException cleanupError)
+                {
+                    _logger.LogError(cleanupError, "Permanent failure releasing notification claim after delivery error: {DeliveryError}", deliveryError.Message);
+                    return;
                 }
             }
         }
 
-        // Keep retrying the state update without sending a second email.
+        /// <summary>
+        /// Marks an email sent with an ETag condition and retries only transient storage failures.
+        /// </summary>
         private async Task MarkSentAsync(TableClient tableClient, TableEntity notification)
         {
-            for (int attempt = 0; ; attempt++)
+            notification["State"] = "Sent";
+            notification.Remove("LeaseUntil");
+            for (int attempt = 0; attempt < StorageRetryAttempts; attempt++)
             {
                 try
                 {
-                    await tableClient.UpsertEntityAsync(notification, TableUpdateMode.Replace);
+                    await tableClient.UpdateEntityAsync(notification, notification.ETag, TableUpdateMode.Replace);
                     return;
                 }
-                catch (Exception error)
+                catch (RequestFailedException error) when (error.Status == 412 || TableStorageErrors.IsTransient(error))
                 {
-                    _logger.LogError(error, "Failed to record successful moderator email delivery");
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
+                    var current = (await tableClient.GetEntityAsync<TableEntity>(
+                        notification.PartitionKey, notification.RowKey)).Value;
+                    if (current.GetString("Owner") != notification.GetString("Owner") ||
+                        current.GetString("State") == "Abandoned")
+                    {
+                        throw new InvalidOperationException("Moderator notification claim ownership was lost.", error);
+                    }
+                    if (current.GetString("State") == "Sent")
+                    {
+                        return;
+                    }
+                    notification.ETag = current.ETag;
+                    if (attempt + 1 == StorageRetryAttempts)
+                    {
+                        throw;
+                    }
+                    _logger.LogWarning(error, "Transient failure recording successful moderator email delivery.");
+                    await Task.Delay(TimeSpan.FromSeconds(attempt + 1));
                 }
             }
         }

@@ -1,8 +1,13 @@
+using Azure;
+using Azure.Data.Tables;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Moq;
 using NotificationSystem.Models;
 using NotificationSystem.Tests.Common;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Net;
@@ -104,6 +109,126 @@ namespace NotificationSystem.Tests.Unit
             Assert.Equal("Latest", handler.Posts[1]["description"]!.GetValue<string>());
         }
 
+        // A stale snapshot cannot replace the marker for the latest successful document version.
+        [Fact]
+        public async Task PostToOrcasite_DoesNotReplaceFingerprintWithStaleSnapshot()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var table = OrcasiteTestHelper.CreateTableClient();
+            var first = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            first["_ts"] = 100;
+            var latest = first.DeepClone();
+            latest["_ts"] = 300;
+            latest["comments"] = "Latest";
+            var stale = first.DeepClone();
+            stale["_ts"] = 200;
+            stale["comments"] = "Stale";
+
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(latest), Element(stale), Element(latest) }, table));
+            Assert.Equal(2, handler.Posts.Count);
+            Assert.Equal("Latest", handler.Posts[1]["description"]!.GetValue<string>());
+        }
+
+        // Snapshot ordering is per Cosmos document, not shared across model reports.
+        [Fact]
+        public async Task PostToOrcasite_TracksVersionsPerDocument()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var table = OrcasiteTestHelper.CreateTableClient();
+            var modelB = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            modelB["id"] = "model-b";
+            modelB["_ts"] = 200;
+            modelB["reviewed"] = true;
+            modelB["comments"] = "Reviewed at 200";
+            var modelA = modelB.DeepClone();
+            modelA["id"] = "model-a";
+            modelA["_ts"] = 300;
+            modelA["reviewed"] = false;
+            modelA.AsObject().Remove("comments");
+            var updatedModelB = modelB.DeepClone();
+            updatedModelB["_ts"] = 250;
+            updatedModelB["comments"] = "Reviewed at 250";
+
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(modelB) }, table));
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(modelA) }, table));
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(updatedModelB) }, table));
+            Assert.Equal(2, handler.Posts.Count);
+            Assert.Equal("Reviewed at 250", handler.Posts[1]["description"]!.GetValue<string>());
+        }
+
+        // Expired claims are recoverable without losing the first Orcasite key or completed-post state.
+        [Fact]
+        public async Task PostToOrcasite_ReclaimsExpiredClaimPreservingState()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var document = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            var claim = new TableEntity("OrcasiteDetection", DetectionClaimKey(document))
+            {
+                ["DetectionId"] = "existing-orcasite-key",
+                ["State"] = "Pending",
+                ["Owner"] = "abandoned-owner",
+                ["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["HasPost"] = true
+            };
+            var table = OrcasiteTestHelper.CreateTableClient(new[] { claim });
+
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(document) }, table));
+            Assert.Empty(handler.Posts);
+        }
+
+        // A recovered claim uses its stored Orcasite idempotency key when posting.
+        [Fact]
+        public async Task PostToOrcasite_ReclaimsExpiredClaimUsingStoredKey()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var document = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            document["reviewed"] = true;
+            var claim = new TableEntity("OrcasiteDetection", DetectionClaimKey(document))
+            {
+                ["DetectionId"] = "existing-orcasite-key",
+                ["State"] = "Pending",
+                ["Owner"] = "abandoned-owner",
+                ["LeaseUntil"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["HasPost"] = false
+            };
+            var table = OrcasiteTestHelper.CreateTableClient(new[] { claim });
+
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(document) }, table));
+            Assert.Equal("existing-orcasite-key", handler.Posts.Single()["idempotency_key"]!.GetValue<string>());
+        }
+
+        // Permanent validation failures are skipped so later valid detections in the batch can proceed.
+        [Fact]
+        public async Task PostToOrcasite_SkipsPermanentInputFailure()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var invalid = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            invalid["location"]!["id"] = "unknown-feed";
+            var valid = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            valid["id"] = "valid-detection";
+
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(invalid), Element(valid) }, OrcasiteTestHelper.CreateTableClient()));
+            Assert.Single(handler.Posts);
+            Assert.Equal("valid-detection", handler.Posts[0]["idempotency_key"]!.GetValue<string>());
+        }
+
+        // Permanent Table Storage failures reach the trigger retry policy instead of looping forever.
+        [Fact]
+        public async Task PostToOrcasite_PropagatesPermanentStorageFailure()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var documents = OrcasiteTestHelper.GetSampleOrcaHelloDetections();
+
+            await Assert.ThrowsAsync<RequestFailedException>(() =>
+                function.ProcessDocumentsAsync(documents, OrcasiteTestHelper.CreateTableClient(permanentUpsertFailures: 1)));
+        }
+
         // Concurrent model reports must not both create an Orcasite post.
         [Fact]
         public async Task PostToOrcasite_DeduplicatesConcurrentBatches()
@@ -157,6 +282,20 @@ namespace NotificationSystem.Tests.Unit
         }
 
         private static JsonElement Element(JsonNode node) => JsonSerializer.SerializeToElement(node);
+
+        /// <summary>
+        /// Builds the same stable detection key used by the production claim table.
+        /// </summary>
+        private static string DetectionClaimKey(JsonNode document)
+        {
+            DateTime timestamp = DateTimeOffset.Parse(document["timestamp"]!.GetValue<string>()).UtcDateTime;
+            var location = document["location"]!;
+            string? id = location["id"]?.GetValue<string>();
+            string? name = location["name"]?.GetValue<string>();
+            string locationIdentity = !string.IsNullOrWhiteSpace(id) ? "id:" + id.Trim() : "name:" + (name ?? "").Trim().ToUpperInvariant();
+            string locationKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(locationIdentity)));
+            return timestamp.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture) + "-" + locationKey;
+        }
 
         // Create the function with an HTTP handler that captures Orcasite posts.
         private static PostToOrcasite CreateFunction(CaptureHandler handler)

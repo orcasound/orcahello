@@ -17,7 +17,10 @@ namespace NotificationSystem.Tests.Common
         private static string _solutionDirectory;
 
         // Simulate atomic table operations and ETags for Orcasite claims.
-        public static TableClient CreateTableClient()
+        public static TableClient CreateTableClient(
+            IEnumerable<TableEntity>? initialEntities = null,
+            int transientUpsertFailures = 0,
+            int permanentUpsertFailures = 0)
         {
             var entities = new Dictionary<(string, string), TableEntity>();
             var gate = new object();
@@ -31,6 +34,15 @@ namespace NotificationSystem.Tests.Common
                         copy[property.Key] = property.Value;
                 }
                 return copy;
+            }
+            foreach (var initialEntity in initialEntities ?? Array.Empty<TableEntity>())
+            {
+                var copy = Copy(initialEntity);
+                if (copy.ETag == default)
+                {
+                    copy.ETag = new ETag($"\"{Guid.NewGuid()}\"");
+                }
+                entities.Add((copy.PartitionKey, copy.RowKey), copy);
             }
             mock.Setup(x => x.AddEntityAsync(It.IsAny<TableEntity>(), default))
                 .ReturnsAsync((TableEntity entity, CancellationToken token) =>
@@ -73,6 +85,14 @@ namespace NotificationSystem.Tests.Common
             mock.Setup(x => x.UpsertEntityAsync(It.IsAny<TableEntity>(), TableUpdateMode.Replace, default))
                 .ReturnsAsync((TableEntity entity, TableUpdateMode mode, CancellationToken token) =>
                 {
+                    if (transientUpsertFailures-- > 0)
+                    {
+                        throw new RequestFailedException(503, "Storage unavailable");
+                    }
+                    if (permanentUpsertFailures-- > 0)
+                    {
+                        throw new RequestFailedException(403, "Forbidden");
+                    }
                     lock (gate)
                     {
                         var copy = Copy(entity);

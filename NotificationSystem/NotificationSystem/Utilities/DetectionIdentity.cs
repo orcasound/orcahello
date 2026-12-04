@@ -23,5 +23,33 @@ namespace NotificationSystem.Utilities
             string locationKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
             return timestamp.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture) + "-" + locationKey;
         }
+
+        /// <summary>
+        /// Tries to create an identity for a detection with the required timestamp and location.
+        /// </summary>
+        internal static bool TryCreate(JsonElement document, out string identity)
+        {
+            identity = null;
+            if (document.ValueKind != JsonValueKind.Object ||
+                !document.TryGetProperty("timestamp", out var timestampElement) ||
+                timestampElement.ValueKind != JsonValueKind.String ||
+                !timestampElement.TryGetDateTimeOffset(out var timestamp) ||
+                !document.TryGetProperty("location", out var location) ||
+                location.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string id = location.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.String
+                ? idElement.GetString()
+                : null;
+            string name = location.TryGetProperty("name", out var nameElement) && nameElement.ValueKind == JsonValueKind.String
+                ? nameElement.GetString()
+                : null;
+            string locationIdentity = !string.IsNullOrWhiteSpace(id) ? "id:" + id.Trim() : "name:" + (name ?? "").Trim().ToUpperInvariant();
+            string locationKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(locationIdentity)));
+            identity = timestamp.UtcDateTime.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture) + "-" + locationKey;
+            return true;
+        }
     }
 }
