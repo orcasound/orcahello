@@ -513,26 +513,157 @@ namespace NotificationSystem.Tests.Integration
                 }
             }
 
+            // Mutations to inserted or retrieved objects do not alter persisted state.
+            [Fact]
+            public async Task TableClientMock_StoresSnapshots()
+            {
+                var table = CreateTableClientMock(markSentFailures: 1);
+                var entity = new TableEntity("ModeratorNotification", "snapshot") { ["State"] = "Pending" };
+                await table.Object.AddEntityAsync(entity);
+                entity["State"] = "Sent";
+                await Assert.ThrowsAsync<RequestFailedException>(() => table.Object.UpsertEntityAsync(entity, TableUpdateMode.Replace));
+                var stored = (await table.Object.GetEntityAsync<TableEntity>(entity.PartitionKey, entity.RowKey)).Value;
+                Assert.Equal("Pending", stored.GetString("State"));
+                stored["State"] = "Sent";
+                Assert.Equal("Pending", (await table.Object.GetEntityAsync<TableEntity>(entity.PartitionKey, entity.RowKey)).Value.GetString("State"));
+                await table.Object.UpsertEntityAsync(entity, TableUpdateMode.Replace);
+                Assert.Equal("Sent", (await table.Object.GetEntityAsync<TableEntity>(entity.PartitionKey, entity.RowKey)).Value.GetString("State"));
+            }
+
+            // Permanent cleanup failures preserve the original delivery error and do not hang.
+            [Theory]
+            [InlineData(400)]
+            [InlineData(403)]
+            public async Task ProcessDocumentsAsync_PreservesDeliveryErrorAfterPermanentCleanupFailure(int status)
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var deliveryError = new InvalidOperationException("Delivery failed.");
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).ThrowsAsync(deliveryError);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(cleanupError: new RequestFailedException(status, "Permanent failure"));
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
+                    }) };
+                    var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") })
+                            .WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.Same(deliveryError, error);
+                    table.Verify(x => x.DeleteEntityAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ETag>(), default), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // Permanent success-state failures propagate without repeatedly writing or sending.
+            [Theory]
+            [InlineData(400)]
+            [InlineData(403)]
+            public async Task ProcessDocumentsAsync_PropagatesPermanentSuccessStateFailure(int status)
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(markSentError: new RequestFailedException(status, "Permanent failure"));
+                    var input = new[] { JsonSerializer.SerializeToElement(new
+                    {
+                        timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
+                    }) };
+                    var error = await Assert.ThrowsAsync<RequestFailedException>(() =>
+                        function.ProcessDocumentsAsync(table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") })
+                            .WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.Equal(status, error.Status);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
+                    table.Verify(x => x.UpsertEntityAsync(It.IsAny<TableEntity>(), TableUpdateMode.Replace, default), Times.Once);
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
+            // An abandoned first recipient must not prevent later recipients and detections from being sent.
+            [Fact]
+            public async Task ProcessDocumentsAsync_ContinuesPastAbandonedClaim()
+            {
+                var previousSenderEmail = Environment.GetEnvironmentVariable("SenderEmail");
+                Environment.SetEnvironmentVariable("SenderEmail", "sender@example.com");
+                try
+                {
+                    var email = new Mock<IEmailService>();
+                    email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
+                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var table = CreateTableClientMock(abandonFirstClaim: true);
+                    var timestamp = DateTime.UtcNow;
+                    var input = new[]
+                    {
+                        JsonSerializer.SerializeToElement(new { timestamp, location = new { name = "MaST Center" } }),
+                        JsonSerializer.SerializeToElement(new { timestamp = timestamp.AddSeconds(1), location = new { name = "MaST Center" } })
+                    };
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        function.ProcessDocumentsAsync(table.Object, input, new[]
+                        {
+                            new ModeratorEmailEntity("first@example.com"), new ModeratorEmailEntity("second@example.com")
+                        }).WaitAsync(TimeSpan.FromSeconds(40)));
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Exactly(3));
+                    email.Verify(x => x.SendEmailAsync(It.Is<SendEmailRequest>(
+                        request => request.Destination.ToAddresses.Contains("second@example.com"))), Times.Exactly(2));
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SenderEmail", previousSenderEmail);
+                }
+            }
+
             // Simulates persisted notification records without contacting Azure Table Storage.
-            private static Mock<TableClient> CreateTableClientMock(int cleanupFailures = 0, int markSentFailures = 0)
+            private static Mock<TableClient> CreateTableClientMock(int cleanupFailures = 0, int markSentFailures = 0,
+                Exception? cleanupError = null, Exception? markSentError = null, bool abandonFirstClaim = false)
             {
                 var notifications = new ConcurrentDictionary<string, TableEntity>();
                 var tableClientMock = new Mock<TableClient>();
+                // Table Storage does not retain references to entities owned by the caller.
+                static TableEntity Copy(TableEntity entity)
+                {
+                    var copy = new TableEntity(entity.PartitionKey, entity.RowKey) { ETag = entity.ETag };
+                    foreach (var property in entity)
+                    {
+                        copy[property.Key] = property.Value;
+                    }
+                    return copy;
+                }
                 tableClientMock.Setup(x => x.AddEntityAsync(It.IsAny<TableEntity>(), default))
                     .ReturnsAsync((TableEntity entity, CancellationToken token) =>
                     {
                         entity.ETag = new ETag($"\"{Guid.NewGuid()}\"");
-                        if (!notifications.TryAdd(entity.RowKey, entity))
+                        if (!notifications.TryAdd(entity.RowKey, Copy(entity)))
                         {
                             throw new RequestFailedException(409, "Conflict");
                         }
 
+                        if (abandonFirstClaim && notifications.Count == 1)
+                        {
+                            throw new RequestFailedException(409, "Abandoned claim");
+                        }
                         return Mock.Of<Response>();
                     });
                 tableClientMock.Setup(x => x.DeleteEntityAsync(
                     "ModeratorNotification", It.IsAny<string>(), It.IsAny<ETag>(), default))
                     .Callback<string, string, ETag, CancellationToken>((partitionKey, rowKey, etag, token) =>
                     {
+                        if (cleanupError != null)
+                        {
+                            throw cleanupError;
+                        }
                         if (cleanupFailures-- > 0)
                         {
                             throw new RequestFailedException(503, "Storage unavailable");
@@ -555,17 +686,21 @@ namespace NotificationSystem.Tests.Integration
                         {
                             throw new RequestFailedException(404, "Not found");
                         }
-                        return Response.FromValue(entity, Mock.Of<Response>());
+                        return Response.FromValue(Copy(entity), Mock.Of<Response>());
                     });
                 tableClientMock.Setup(x => x.UpsertEntityAsync(
                     It.IsAny<TableEntity>(), TableUpdateMode.Replace, default))
                     .ReturnsAsync((TableEntity entity, TableUpdateMode mode, CancellationToken token) =>
                     {
+                        if (markSentError != null)
+                        {
+                            throw markSentError;
+                        }
                         if (markSentFailures-- > 0)
                         {
                             throw new RequestFailedException(503, "Storage unavailable");
                         }
-                        notifications[entity.RowKey] = entity;
+                        notifications[entity.RowKey] = Copy(entity);
                         return Mock.Of<Response>();
                     });
                 return tableClientMock;

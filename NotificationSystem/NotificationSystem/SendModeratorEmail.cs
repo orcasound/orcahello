@@ -10,6 +10,7 @@ using RateLimiter;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -50,6 +51,7 @@ namespace NotificationSystem
             }
 
             var notifiedMinutes = new HashSet<string>();
+            ExceptionDispatchInfo failure = null;
             var timeConstraint = TimeLimiter.GetFromMaxCountByInterval(SendRate, TimeSpan.FromSeconds(1));
             foreach (var document in input)
             {
@@ -79,34 +81,42 @@ namespace NotificationSystem
                 _logger.LogInformation("Retrieving email list and sending notifications");
                 foreach (var emailEntity in recipients)
                 {
-                    await timeConstraint;
-                    string recipientKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(emailEntity.Email)));
-                    var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}")
-                    {
-                        ["State"] = "Pending",
-                        ["Owner"] = Guid.NewGuid().ToString()
-                    };
-                    if (!await TryClaimAsync(tableClient, notification))
-                    {
-                        continue;
-                    }
-
                     try
                     {
-                        var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
-                            emailEntity.Email, emailSubject, body);
-                        await _emailService.SendEmailAsync(email);
+                        await timeConstraint;
+                        string recipientKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(emailEntity.Email)));
+                        var notification = new TableEntity("ModeratorNotification", $"{notificationKey}-{recipientKey}")
+                        {
+                            ["State"] = "Pending",
+                            ["Owner"] = Guid.NewGuid().ToString()
+                        };
+                        if (!await TryClaimAsync(tableClient, notification))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var email = EmailHelpers.CreateEmail(Environment.GetEnvironmentVariable("SenderEmail"),
+                                emailEntity.Email, emailSubject, body);
+                            await _emailService.SendEmailAsync(email);
+                        }
+                        catch (Exception deliveryError)
+                        {
+                            _logger.LogError(deliveryError, "Moderator email delivery failed; releasing notification claim");
+                            await ReleaseClaimAsync(tableClient, notification, deliveryError);
+                            throw;
+                        }
+                        notification["State"] = "Sent";
+                        await MarkSentAsync(tableClient, notification);
                     }
-                    catch (Exception deliveryError)
+                    catch (Exception error)
                     {
-                        _logger.LogError(deliveryError, "Moderator email delivery failed; releasing notification claim");
-                        await ReleaseClaimAsync(tableClient, notification, deliveryError);
-                        throw;
+                        failure ??= ExceptionDispatchInfo.Capture(error);
                     }
-                    notification["State"] = "Sent";
-                    await MarkSentAsync(tableClient, notification);
                 }
             }
+            failure?.Throw();
         }
 
         // Wait for an in-flight claim to complete or be released, rather than treating it as sent.
@@ -158,15 +168,20 @@ namespace NotificationSystem
                 {
                     return;
                 }
-                catch (Exception cleanupError)
+                catch (Exception cleanupError) when (TableStorageRetry.IsTransient(cleanupError) && attempt < 4)
                 {
                     _logger.LogError(cleanupError, "Failed to release notification claim after delivery error: {DeliveryError}", deliveryError.Message);
                     await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));
                 }
+                catch (Exception cleanupError)
+                {
+                    _logger.LogError(cleanupError, "Notification claim cleanup failed permanently or exhausted retries; preserving delivery failure");
+                    return;
+                }
             }
         }
 
-        // Keep retrying the state update without sending a second email.
+        // Retry transient state update failures without sending a second email.
         private async Task MarkSentAsync(TableClient tableClient, TableEntity notification)
         {
             for (int attempt = 0; ; attempt++)
@@ -176,7 +191,7 @@ namespace NotificationSystem
                     await tableClient.UpsertEntityAsync(notification, TableUpdateMode.Replace);
                     return;
                 }
-                catch (Exception error)
+                catch (Exception error) when (TableStorageRetry.IsTransient(error) && attempt < 4)
                 {
                     _logger.LogError(error, "Failed to record successful moderator email delivery");
                     await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));

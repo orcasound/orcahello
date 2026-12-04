@@ -412,7 +412,7 @@ namespace NotificationSystem.Models
                 return false;
             }
             idString = id.GetString();
-            if (idString == null)
+            if (string.IsNullOrWhiteSpace(idString))
             {
                 _logger.LogError($"Couldn't get ID as a string");
                 return false;
@@ -459,6 +459,24 @@ namespace NotificationSystem.Models
         }
 
         /// <summary>
+        /// Reject unsupported or malformed detections before acquiring persistent delivery state.
+        /// </summary>
+        public bool IsValidDetection(JsonElement document)
+        {
+            try
+            {
+                return ParseMachineDetection(document.GetRawText(), out _, out _, out _, out _) &&
+                    document.GetProperty("timestamp").TryGetDateTimeOffset(out _);
+            }
+            catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or
+                FormatException or ArgumentException)
+            {
+                _logger.LogError(error, "Skipping invalid Orcasite detection");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Given a machine detection (in JSON), report it to Orcasite.
         /// </summary>
         /// <param name="json">Machine detection</param>
@@ -466,9 +484,23 @@ namespace NotificationSystem.Models
         public async Task<bool> PostDetectionAsync(
             string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
         {
+            return await PostDetectionWithResultAsync(json, idempotencyKey, overrideDescription, description) == PostResult.Sent;
+        }
+
+        /// <summary>
+        /// Indicates whether a detection was sent, rejected permanently, or should be retried.
+        /// </summary>
+        public enum PostResult { Sent, PermanentFailure, RetryableFailure }
+
+        /// <summary>
+        /// Distinguish permanent rejections from delivery failures that should retry the trigger.
+        /// </summary>
+        public async Task<PostResult> PostDetectionWithResultAsync(
+            string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
+        {
             if (!ParseMachineDetection(json, out var id, out var timestamp, out var feedId, out var comments))
             {
-                return false;
+                return PostResult.PermanentFailure;
             }
             if (overrideDescription)
             {
@@ -518,11 +550,13 @@ namespace NotificationSystem.Models
             {
                 string message = await response.Content.ReadAsStringAsync();
                 _logger.LogError($"Error: {response.StatusCode} - {message}");
-                return false;
+                return response.StatusCode == System.Net.HttpStatusCode.RequestTimeout ||
+                    (int)response.StatusCode == 429 || (int)response.StatusCode >= 500
+                    ? PostResult.RetryableFailure : PostResult.PermanentFailure;
             }
 
             _logger.LogInformation($"Detection for {timestamp} posted successfully!");
-            return true;
+            return PostResult.Sent;
         }
 
         Dictionary<string, List<string>> _s3FoldersCache = new Dictionary<string, List<string>>();

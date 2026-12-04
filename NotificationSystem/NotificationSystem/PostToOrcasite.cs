@@ -47,6 +47,10 @@ namespace NotificationSystem
 
             foreach (var document in input)
             {
+                if (!_helper.IsValidDetection(document))
+                {
+                    continue;
+                }
                 bool ok = await PostOnceAsync(tableClient, document);
                 if (!ok)
                 {
@@ -93,26 +97,25 @@ namespace NotificationSystem
                 bool hasVersion = document.TryGetProperty("_ts", out var versionElement) && versionElement.ValueKind == JsonValueKind.Number &&
                     versionElement.TryGetInt64(out _);
                 long version = hasVersion ? versionElement.GetInt64() : 0;
-                if (hasVersion && claim.GetInt64("LatestVersion") is long latestVersion && version < latestVersion)
+                if (hasVersion && previous?.GetInt64("LatestVersion") is long latestVersion && version < latestVersion)
                 {
-                    await SaveAsync(tableClient, new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint });
                     return true;
                 }
                 bool post = claim.GetBoolean("HasPost") != true || previous != null || reviewed;
                 string reviewedId = claim.GetString("ReviewedId");
                 bool preserveDescription = !reviewed && reviewedId != null && reviewedId != id;
-                if (post && !await _helper.PostDetectionAsync(document.ToString(), claim.GetString("DetectionId"),
-                    preserveDescription, claim.GetString("ReviewedComments")))
+                if (post)
                 {
-                    return false;
+                    var result = await _helper.PostDetectionWithResultAsync(document.ToString(), claim.GetString("DetectionId"),
+                        preserveDescription, claim.GetString("ReviewedComments"));
+                    if (result != OrcasiteHelper.PostResult.Sent)
+                    {
+                        return result == OrcasiteHelper.PostResult.PermanentFailure;
+                    }
                 }
                 if (post)
                 {
                     claim["HasPost"] = true;
-                    if (hasVersion)
-                    {
-                        claim["LatestVersion"] = version;
-                    }
                     if (reviewed)
                     {
                         claim["ReviewedId"] = id;
@@ -130,6 +133,10 @@ namespace NotificationSystem
                 }
 
                 var marker = new TableEntity("OrcasiteDocument", documentKey) { ["Fingerprint"] = fingerprint };
+                if (hasVersion)
+                {
+                    marker["LatestVersion"] = version;
+                }
                 await SaveAsync(tableClient, marker);
                 return true;
             }
@@ -147,6 +154,8 @@ namespace NotificationSystem
             {
                 ["DetectionId"] = id,
                 ["State"] = "Pending",
+                ["Owner"] = Guid.NewGuid().ToString(),
+                ["LeaseExpires"] = DateTimeOffset.UtcNow.AddMinutes(5),
                 ["HasPost"] = false
             };
             try
@@ -161,9 +170,13 @@ namespace NotificationSystem
             for (int attempt = 0; attempt < 30; attempt++)
             {
                 claim = (await tableClient.GetEntityAsync<TableEntity>("OrcasiteDetection", key)).Value;
-                if (claim.GetString("State") == "Ready")
+                if (claim.GetString("State") == "Ready" ||
+                    (claim.GetDateTimeOffset("LeaseExpires") ?? claim.Timestamp?.AddMinutes(5) ?? DateTimeOffset.MinValue)
+                        <= DateTimeOffset.UtcNow)
                 {
                     claim["State"] = "Pending";
+                    claim["Owner"] = Guid.NewGuid().ToString();
+                    claim["LeaseExpires"] = DateTimeOffset.UtcNow.AddMinutes(5);
                     try
                     {
                         await tableClient.UpdateEntityAsync(claim, claim.ETag, TableUpdateMode.Replace);
@@ -186,10 +199,40 @@ namespace NotificationSystem
             {
                 try
                 {
-                    await tableClient.UpsertEntityAsync(entity, TableUpdateMode.Replace);
+                    if (entity.PartitionKey == "OrcasiteDetection")
+                    {
+                        var current = (await tableClient.GetEntityAsync<TableEntity>(entity.PartitionKey, entity.RowKey)).Value;
+                        if (current.GetString("Owner") != entity.GetString("Owner"))
+                        {
+                            if (entity.GetString("State") == "Ready")
+                            {
+                                return;
+                            }
+                            throw new InvalidOperationException("Orcasite detection claim ownership was lost.");
+                        }
+                        // A lost response to a successful release must not unlock a subsequent owner.
+                        if (current.GetString("State") == "Ready")
+                        {
+                            if (entity.GetString("State") == "Ready")
+                            {
+                                return;
+                            }
+                            throw new InvalidOperationException("Orcasite detection claim was already released.");
+                        }
+                        entity["LeaseExpires"] = DateTimeOffset.UtcNow.AddMinutes(5);
+                        await tableClient.UpdateEntityAsync(entity, current.ETag, TableUpdateMode.Replace);
+                    }
+                    else
+                    {
+                        await tableClient.UpsertEntityAsync(entity, TableUpdateMode.Replace);
+                    }
                     return;
                 }
-                catch (Exception ex)
+                catch (RequestFailedException ex) when (ex.Status == 412 && attempt < 4)
+                {
+                    // Recheck ownership after another conditional write or a lost response.
+                }
+                catch (Exception ex) when (TableStorageRetry.IsTransient(ex) && attempt < 4)
                 {
                     _logger.LogError(ex, "Failed to persist Orcasite detection state");
                     await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt + 1, 30)));

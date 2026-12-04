@@ -17,7 +17,7 @@ namespace NotificationSystem.Tests.Common
         private static string _solutionDirectory;
 
         // Simulate atomic table operations and ETags for Orcasite claims.
-        public static TableClient CreateTableClient()
+        public static TableClient CreateTableClient(Action<TableEntity>? afterUpdate = null)
         {
             var entities = new Dictionary<(string, string), TableEntity>();
             var gate = new object();
@@ -67,6 +67,7 @@ namespace NotificationSystem.Tests.Common
                         var copy = Copy(entity);
                         copy.ETag = new ETag($"\"{Guid.NewGuid()}\"");
                         entities[key] = copy;
+                        afterUpdate?.Invoke(copy);
                         return Mock.Of<Response>();
                     }
                 });
