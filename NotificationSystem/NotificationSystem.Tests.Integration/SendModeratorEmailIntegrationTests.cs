@@ -573,18 +573,24 @@ namespace NotificationSystem.Tests.Integration
                 {
                     var email = new Mock<IEmailService>();
                     email.Setup(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>())).Returns(Task.CompletedTask);
-                    var function = new SendModeratorEmail(Mock.Of<ILogger<SendModeratorEmail>>(), email.Object);
+                    var logger = new Mock<ILogger<SendModeratorEmail>>();
+                    var function = new SendModeratorEmail(logger.Object, email.Object);
                     var table = CreateTableClientMock(markSentError: new RequestFailedException(status, "Permanent failure"));
                     var input = new[] { JsonSerializer.SerializeToElement(new
                     {
                         timestamp = DateTime.UtcNow, location = new { name = "MaST Center" }
                     }) };
                     var error = await Assert.ThrowsAsync<RequestFailedException>(() =>
-                        function.ProcessDocumentsAsync(table.Object, input, new[] { new ModeratorEmailEntity("moderator@example.com") })
+                        function.ProcessDocumentsAsync(table.Object, input, new[]
+                        {
+                            new ModeratorEmailEntity("first@example.com"), new ModeratorEmailEntity("second@example.com")
+                        })
                             .WaitAsync(TimeSpan.FromSeconds(5)));
                     Assert.Equal(status, error.Status);
-                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Once);
-                    table.Verify(x => x.UpsertEntityAsync(It.IsAny<TableEntity>(), TableUpdateMode.Replace, default), Times.Once);
+                    email.Verify(x => x.SendEmailAsync(It.IsAny<SendEmailRequest>()), Times.Exactly(2));
+                    table.Verify(x => x.UpsertEntityAsync(It.IsAny<TableEntity>(), TableUpdateMode.Replace, default), Times.Exactly(2));
+                    logger.Verify(x => x.Log(LogLevel.Error, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(),
+                        It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Exactly(2));
                 }
                 finally
                 {

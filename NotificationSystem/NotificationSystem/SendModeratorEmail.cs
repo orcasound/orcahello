@@ -112,6 +112,7 @@ namespace NotificationSystem
                     }
                     catch (Exception error)
                     {
+                        _logger.LogError(error, "Moderator notification failed for detection {NotificationKey}; continuing the batch", notificationKey);
                         failure ??= ExceptionDispatchInfo.Capture(error);
                     }
                 }

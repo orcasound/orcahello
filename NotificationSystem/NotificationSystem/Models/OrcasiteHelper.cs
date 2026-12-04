@@ -466,7 +466,7 @@ namespace NotificationSystem.Models
             try
             {
                 return ParseMachineDetection(document.GetRawText(), out _, out _, out _, out _) &&
-                    document.GetProperty("timestamp").TryGetDateTimeOffset(out _);
+                    DateTimeOffset.TryParse(document.GetProperty("timestamp").GetString(), out _);
             }
             catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or
                 FormatException or ArgumentException)

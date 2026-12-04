@@ -151,6 +151,22 @@ namespace NotificationSystem.Tests.Unit
             Assert.Single(handler.Posts);
         }
 
+        // Orcasite retains its existing timestamp formats while deduplicating equivalent instants.
+        [Fact]
+        public async Task PostToOrcasite_AcceptsEquivalentTimestampFormats()
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var table = OrcasiteTestHelper.CreateTableClient();
+            var first = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            var duplicate = first.DeepClone();
+            duplicate["id"] = "other-model";
+            duplicate["timestamp"] = DateTimeOffset.Parse(first["timestamp"]!.GetValue<string>())
+                .ToString("MM/dd/yyyy HH:mm:ss.fffffff zzz", System.Globalization.CultureInfo.InvariantCulture);
+            Assert.True(await function.ProcessDocumentsAsync(new[] { Element(first), Element(duplicate) }, table));
+            Assert.Single(handler.Posts);
+        }
+
         // Only transient API failures request a batch retry.
         [Theory]
         [InlineData(HttpStatusCode.BadRequest, true)]
