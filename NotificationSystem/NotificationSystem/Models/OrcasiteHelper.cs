@@ -114,11 +114,9 @@ namespace NotificationSystem.Models
                 if (_orcasiteFeedsArray == null)
                 {
                     _logger.LogError("Failed to retrieve orcasite feeds.");
+                    throw new InvalidOperationException("Failed to retrieve Orcasite feeds.");
                 }
-                else
-                {
-                    HydrophoneLocations.Initialize(GetLocationToHydrophoneIdMap(_orcasiteFeedsArray.Value));
-                }
+                HydrophoneLocations.Initialize(GetLocationToHydrophoneIdMap(_orcasiteFeedsArray.Value));
 
                 string? currentEpochStart = configuration["CURRENT_EPOCH_START"];
                 if (currentEpochStart != null)
@@ -269,11 +267,11 @@ namespace NotificationSystem.Models
         /// <summary>
         /// Given a detection, extract the nominal timestamp from it.
         /// </summary>
-        /// <param name="orcaHelloDetection">Detection to look in</param>
+        /// <param name="machineDetection">Detection to look in</param>
         /// <returns>Timestamp in DateTime format, or null on error</returns>
-        DateTime? TryGetTimestamp(JsonElement orcaHelloDetection)
+        DateTime? TryGetTimestamp(JsonElement machineDetection)
         {
-            if (!orcaHelloDetection.TryGetProperty("timestamp", out var timestamp))
+            if (!machineDetection.TryGetProperty("timestamp", out var timestamp))
             {
                 _logger.LogError($"Missing timestamp in ExecuteTask result");
                 return null;
@@ -295,11 +293,11 @@ namespace NotificationSystem.Models
         /// <summary>
         /// Given a detection, extract the location id (e.g., "rpi_orcasound_lab") from it.
         /// </summary>
-        /// <param name="orcaHelloDetection">Detection to look in</param>
+        /// <param name="machineDetection">Detection to look in</param>
         /// <returns>Location ID as used by S3 and Orcasite</returns>
-        string TryGetLocationIdString(JsonElement orcaHelloDetection)
+        string TryGetLocationIdString(JsonElement machineDetection)
         {
-            if (!orcaHelloDetection.TryGetProperty("location", out var location))
+            if (!machineDetection.TryGetProperty("location", out var location))
             {
                 _logger.LogError($"Missing location in ExecuteTask result");
                 return null;
@@ -332,11 +330,11 @@ namespace NotificationSystem.Models
         /// <summary>
         /// Get the start time offset, in seconds, of the best prediction.
         /// </summary>
-        /// <param name="orcaHelloDetection">OrcaHello detection to check</param>
+        /// <param name="machineDetection">Machine detection to check</param>
         /// <returns>Start time offset, in seconds, or null on error</returns>
-        double? TryGetBestStartTime(JsonElement orcaHelloDetection)
+        double? TryGetBestStartTime(JsonElement machineDetection)
         {
-            if (!orcaHelloDetection.TryGetProperty("predictions", out var predictions))
+            if (!machineDetection.TryGetProperty("predictions", out var predictions))
             {
                 _logger.LogError($"Missing predictions");
                 return null;
@@ -385,7 +383,7 @@ namespace NotificationSystem.Models
         }
 
         /// <summary>
-        /// Parse JSON representing an OrcaHello detection into just the fields we need.
+        /// Parse JSON representing a machine detection into just the fields we need.
         /// </summary>
         /// <param name="json">JSON to parse</param>
         /// <param name="id">ID of the detection</param>
@@ -393,15 +391,29 @@ namespace NotificationSystem.Models
         /// <param name="feedId">Feed ID for the hydrophone node in the detection</param>
         /// <param name="commentsString">Comments in the detection</param>
         /// <returns>true on success, false on failure</returns>
-        private bool ParseOrcaHelloDetection(string json, out string idString, out string timestampString, out string feedId, out string commentsString)
+        private bool ParseMachineDetection(string json, out string idString, out string timestampString, out string feedId, out string commentsString)
         {
             idString = null;
             timestampString = null;
             feedId = null;
             commentsString = null;
 
-            JsonElement orcaHelloDetection = JsonDocument.Parse(json).RootElement;
-            if (!orcaHelloDetection.TryGetProperty("id", out var id))
+            JsonElement machineDetection;
+            try
+            {
+                machineDetection = JsonDocument.Parse(json).RootElement;
+            }
+            catch (JsonException)
+            {
+                _logger.LogError("Invalid detection JSON.");
+                return false;
+            }
+            if (machineDetection.ValueKind != JsonValueKind.Object)
+            {
+                _logger.LogError("Detection JSON must be an object.");
+                return false;
+            }
+            if (!machineDetection.TryGetProperty("id", out var id))
             {
                 _logger.LogError($"Missing id in ExecuteTask result");
                 return false;
@@ -412,13 +424,13 @@ namespace NotificationSystem.Models
                 return false;
             }
             idString = id.GetString();
-            if (idString == null)
+            if (string.IsNullOrWhiteSpace(idString))
             {
                 _logger.LogError($"Couldn't get ID as a string");
                 return false;
             }
 
-            string locationIdString = TryGetLocationIdString(orcaHelloDetection);
+            string locationIdString = TryGetLocationIdString(machineDetection);
             if (locationIdString == null)
             {
                 return false;
@@ -432,15 +444,15 @@ namespace NotificationSystem.Models
                 return false;
             }
 
-            // Get timestamp according to OrcaHello.
-            DateTime? dateTime = TryGetTimestamp(orcaHelloDetection);
+            // Get timestamp.
+            DateTime? dateTime = TryGetTimestamp(machineDetection);
             if (dateTime == null)
             {
                 return false;
             }
 
             // Get offset of best prediction.
-            double? startTime = TryGetBestStartTime(orcaHelloDetection);
+            double? startTime = TryGetBestStartTime(machineDetection);
             if (startTime != null)
             {
                 // Adjust the timestamp by the start time of the best prediction.
@@ -449,9 +461,9 @@ namespace NotificationSystem.Models
 
             timestampString = dateTime.Value.ToString("o"); // ISO 8601 format
 
-            // Get comments from OrcaHello.  This property will only be present
-            // if the detection was already moderated within OrcaHello.
-            if (orcaHelloDetection.TryGetProperty("comments", out var comments))
+            // Get comments.  This property will only be present
+            // if the detection was already moderated.
+            if (machineDetection.TryGetProperty("comments", out var comments))
             {
                 commentsString = comments.ValueKind == JsonValueKind.String ? comments.GetString() : null;
             }
@@ -459,20 +471,58 @@ namespace NotificationSystem.Models
         }
 
         /// <summary>
-        /// Given an OrcaHello detection (in JSON), report it to Orcasite.
+        /// Reject unsupported or malformed detections before acquiring persistent delivery state.
         /// </summary>
-        /// <param name="json">OrcaHello detection</param>
-        /// <returns>true on success, false on failure</returns>
-        public async Task<bool> PostDetectionAsync(string json)
+        public bool IsValidDetection(JsonElement document)
         {
-            if (!ParseOrcaHelloDetection(json, out var id, out var timestamp, out var feedId, out var comments))
+            if (_orcasiteFeedsArray == null)
             {
+                return true;
+            }
+            try
+            {
+                return ParseMachineDetection(document.GetRawText(), out _, out _, out _, out _) &&
+                    DateTimeOffset.TryParse(document.GetProperty("timestamp").GetString(), out _);
+            }
+            catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or
+                FormatException or ArgumentException or JsonException)
+            {
+                _logger.LogError(error, "Skipping invalid Orcasite detection");
                 return false;
             }
+        }
 
-            // We assume that the Azure function lease mechanism ensures that each
-            // detection is processed only once, so we don't need to check for duplicates.
-            // We also assume that the Orcasite API will reject duplicates if they do occur.
+        /// <summary>
+        /// Given a machine detection (in JSON), report it to Orcasite.
+        /// </summary>
+        /// <param name="json">Machine detection</param>
+        /// <returns>true when the detection was posted successfully.</returns>
+        public async Task<bool> PostDetectionAsync(
+            string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
+        {
+            return await PostDetectionWithResultAsync(json, idempotencyKey, overrideDescription, description) ==
+                OrcasitePostResult.Succeeded;
+        }
+
+        /// <summary>
+        /// Distinguishes permanent input rejection from retryable delivery failures.
+        /// </summary>
+        public async Task<OrcasitePostResult> PostDetectionWithResultAsync(
+            string json, string idempotencyKey = null, bool overrideDescription = false, string description = null)
+        {
+            if (_orcasiteFeedsArray == null)
+            {
+                _logger.LogError("Orcasite feeds are unavailable.");
+                return OrcasitePostResult.RetryableFailure;
+            }
+            if (!ParseMachineDetection(json, out var id, out var timestamp, out var feedId, out var comments))
+            {
+                return OrcasitePostResult.PermanentFailure;
+            }
+            if (overrideDescription)
+            {
+                comments = description;
+            }
 
             // Compose a detection post.
             JsonObject newDetection = new JsonObject
@@ -485,7 +535,7 @@ namespace NotificationSystem.Models
                         ["description"] = JsonValue.Create(comments),
                         ["feed_id"] = JsonValue.Create(feedId),
                         ["timestamp"] = JsonValue.Create(timestamp),
-                        ["idempotency_key"] = JsonValue.Create(id),
+                        ["idempotency_key"] = JsonValue.Create(idempotencyKey ?? id),
 
                         // "source": "machine" is implied by a POST.
                         //
@@ -517,11 +567,14 @@ namespace NotificationSystem.Models
             {
                 string message = await response.Content.ReadAsStringAsync();
                 _logger.LogError($"Error: {response.StatusCode} - {message}");
-                return false;
+                int statusCode = (int)response.StatusCode;
+                return statusCode is 408 or 429 || statusCode >= 500
+                    ? OrcasitePostResult.RetryableFailure
+                    : OrcasitePostResult.PermanentFailure;
             }
 
             _logger.LogInformation($"Detection for {timestamp} posted successfully!");
-            return true;
+            return OrcasitePostResult.Succeeded;
         }
 
         Dictionary<string, List<string>> _s3FoldersCache = new Dictionary<string, List<string>>();
@@ -590,7 +643,7 @@ namespace NotificationSystem.Models
 
             foreach (JsonElement originalDetection in originalInput)
             {
-                // Get the timestamp that OrcaHello listed in the detection.
+                // Get the timestamp listed in the machine detection.
                 // This is what was used to find the clips, but does not align
                 // with the start of a clip.
                 DateTime? originalDateTime = TryGetTimestamp(originalDetection);

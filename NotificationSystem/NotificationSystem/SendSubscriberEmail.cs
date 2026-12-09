@@ -113,7 +113,14 @@ namespace NotificationSystem
             [TableInput("EmailList", Connection = "OrcaNotificationStorageSetting")] TableClient tableClient)
         {
             // Initialize OrcasiteHelper to fetch feeds data
-            await _orcasiteHelper.InitializeAsync(_configuration);
+            try
+            {
+                await _orcasiteHelper.InitializeAsync(_configuration);
+            }
+            catch (InvalidOperationException error)
+            {
+                _logger.LogWarning(error, "Orcasite feed metadata is unavailable; subscriber emails will use fallback map links.");
+            }
             
             string queueConnection = Environment.GetEnvironmentVariable("OrcaNotificationStorageSetting");
             var queueClient = new QueueClient(queueConnection, "srkwfound");
