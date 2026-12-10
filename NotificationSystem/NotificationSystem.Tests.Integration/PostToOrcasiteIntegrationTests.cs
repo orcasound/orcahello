@@ -131,7 +131,7 @@ namespace NotificationSystem.Tests.Integration
             int oldRunCount = postToOrcasite.SuccessfulRuns;
             var orcasiteHelper = _serviceProvider.GetRequiredService<OrcasiteHelper>();
             await orcasiteHelper.InitializeAsync(configuration);
-            await postToOrcasite.Run(documents);
+            await postToOrcasite.Run(documents, OrcasiteTestHelper.CreateTableClient());
 
             // Assert - Verify the function executed without throwing.
             Assert.NotEqual(oldRunCount, postToOrcasite.SuccessfulRuns);
