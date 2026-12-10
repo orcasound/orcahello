@@ -568,7 +568,7 @@ namespace NotificationSystem.Models
                 string message = await response.Content.ReadAsStringAsync();
                 _logger.LogError($"Error: {response.StatusCode} - {message}");
                 int statusCode = (int)response.StatusCode;
-                return statusCode is 408 or 429 || statusCode >= 500
+                return statusCode is 401 or 403 or 408 or 429 || statusCode >= 500
                     ? OrcasitePostResult.RetryableFailure
                     : OrcasitePostResult.PermanentFailure;
             }

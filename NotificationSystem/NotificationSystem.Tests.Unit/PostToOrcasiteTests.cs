@@ -330,8 +330,8 @@ namespace NotificationSystem.Tests.Unit
         // Only transient Orcasite API failures fail the batch.
         [Theory]
         [InlineData(HttpStatusCode.BadRequest, true)]
-        [InlineData(HttpStatusCode.Unauthorized, true)]
-        [InlineData(HttpStatusCode.Forbidden, true)]
+        [InlineData(HttpStatusCode.Unauthorized, false)]
+        [InlineData(HttpStatusCode.Forbidden, false)]
         [InlineData(HttpStatusCode.RequestTimeout, false)]
         [InlineData(HttpStatusCode.TooManyRequests, false)]
         [InlineData(HttpStatusCode.ServiceUnavailable, false)]
