@@ -513,8 +513,9 @@ public partial class DetectionMinuteComponent
     };
 
     // Distinct models sorted by name, each paired with its color: registry
-    // color when the model is known, else a fallback slot by sorted position,
-    // so an unknown model still gets the same color on every card.
+    // color when the model is known, else a fallback slot picked from the
+    // model name alone, so an unknown model gets the same color on every card
+    // whatever other models share it.
     private List<KeyValuePair<string, string>> ModelColors
     {
         get
@@ -526,17 +527,31 @@ public partial class DetectionMinuteComponent
                 .OrderBy(m => m, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var fallbackIndex = 0;
             var pairs = new List<KeyValuePair<string, string>>();
             foreach (var model in models)
             {
                 var color = ModelColorRegistry.TryGetValue(model, out var registered)
                     ? registered
-                    : FallbackColorPalette[fallbackIndex++ % FallbackColorPalette.Length];
+                    : FallbackColorFor(model);
                 pairs.Add(new KeyValuePair<string, string>(model, color));
             }
             return pairs;
         }
+    }
+
+    // Unknown model: palette slot from a hash of its name, so one model keeps one
+    // color on every card and across restarts (string.GetHashCode changes per process).
+    // "* 31 + c" makes letter order count; unchecked lets the hash wrap on overflow;
+    // the hash is a uint, so % never returns a negative index.
+    // Two unknown models can still share a slot; the legend names each one.
+    private static string FallbackColorFor(string model)
+    {
+        var hash = 0u;
+        foreach (var c in model.ToUpperInvariant())
+        {
+            hash = unchecked(hash * 31 + c);
+        }
+        return FallbackColorPalette[hash % (uint)FallbackColorPalette.Length];
     }
 
     private string RegionColorFor(string model)
