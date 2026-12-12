@@ -497,33 +497,61 @@ function DrawRegionShades(detectionId, audioUrl, regionsJson) {
 
 	var regions = JSON.parse(regionsJson || '[]');
 
-	if (regions.length === 0) {
-		return;
-	}
+	// What the shades of this minute show. List pages reuse a card's component
+	// for whichever minute lands in its position after a reload: the card is
+	// rebuilt, but the modal keeps the shades of the minute that was there
+	// before. So each overlay records the content it should show, the shades
+	// record the content they were drawn from, and stale shades are replaced.
+	var content = audioUrl + '|' + JSON.stringify(regions);
 
-	// Blazor re-renders the component many times; once every present container
-	// has its shades there is nothing left to draw, so skip the metadata probe.
-	var needsShades = function (containerId) {
-		return document.getElementById('spectrogram-' + containerId) !== null
-			&& document.getElementById('regions-shades-' + containerId) === null;
+	// Looked up inside the container's own overlay, not by id in the whole
+	// document: after a reload the same id can still sit in another card's modal.
+	var shadesIn = function (overlay) {
+		return overlay.querySelector(':scope > [data-regions]');
 	};
 
-	if (!needsShades('card-' + detectionId) && !needsShades('modal-' + detectionId)) {
-		return;
-	}
-
-	var drawInto = function (containerId, duration) {
+	// Claims the container for this content and drops shades left from another
+	// minute; returns the container when it still needs shades, else null.
+	var needsShades = function (containerId) {
 
 		var image = document.getElementById('spectrogram-' + containerId);
 		var waveform = document.getElementById('waveform-' + containerId);
 
-		if (image === null || waveform === null || document.getElementById('regions-shades-' + containerId) !== null) {
-			return;
+		if (image === null || waveform === null) {
+			return null;
 		}
+
+		var overlay = waveform.parentElement;
+		overlay.dataset.regionShades = content;
+
+		var shades = shadesIn(overlay);
+
+		if (shades !== null && shades.dataset.regions !== content) {
+			shades.remove();
+			shades = null;
+		}
+
+		return shades === null && regions.length > 0
+			? { id: containerId, image: image, waveform: waveform, overlay: overlay }
+			: null;
+	};
+
+	// Blazor re-renders the component many times; once every present container
+	// has the right shades there is nothing left to draw, so skip the metadata probe.
+	var containers = [needsShades('card-' + detectionId), needsShades('modal-' + detectionId)]
+		.filter(function (container) { return container !== null; });
+
+	if (containers.length === 0) {
+		return;
+	}
+
+	var drawInto = function (container, duration) {
 
 		var draw = function () {
 
-			if (document.getElementById('regions-shades-' + containerId) !== null) {
+			// Skip when a later call claimed the overlay for another minute, or
+			// when this content is already drawn.
+			if (container.overlay.dataset.regionShades !== content || shadesIn(container.overlay) !== null) {
 				return;
 			}
 
@@ -531,7 +559,8 @@ function DrawRegionShades(detectionId, audioUrl, regionsJson) {
 			// responsive spectrogram image, so the strips follow every resize
 			// and the waveform below is not displaced out of the overlay.
 			var shades = document.createElement('div');
-			shades.id = 'regions-shades-' + containerId;
+			shades.id = 'regions-shades-' + container.id;
+			shades.dataset.regions = content;
 			shades.style.position = 'absolute';
 			shades.style.top = '0';
 			shades.style.left = '0';
@@ -560,14 +589,14 @@ function DrawRegionShades(detectionId, audioUrl, regionsJson) {
 
 			// Inserted below the waveform so the progress cursor stays visible
 			// and seek clicks keep landing on the player.
-			waveform.parentElement.insertBefore(shades, waveform);
+			container.overlay.insertBefore(shades, container.waveform);
 		};
 
-		if (image.complete) {
+		if (container.image.complete) {
 			draw();
 		}
 		else {
-			image.addEventListener('load', draw, { once: true });
+			container.image.addEventListener('load', draw, { once: true });
 		}
 	};
 
@@ -577,8 +606,9 @@ function DrawRegionShades(detectionId, audioUrl, regionsJson) {
 			return;
 		}
 
-		drawInto('card-' + detectionId, duration);
-		drawInto('modal-' + detectionId, duration);
+		containers.forEach(function (container) {
+			drawInto(container, duration);
+		});
 	};
 
 	// preload="metadata" fetches only the audio header, enough to know the clip duration
