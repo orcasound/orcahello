@@ -206,8 +206,8 @@ public partial class DetectionMinuteComponent
             }
 
             // If a detection's comment is of the form "AI: A and B", then parse out the B and add it too.
-            // Parse each detection's own comment: the minute's Comments joins them with "; ",
-            // so B would run on into a sibling's comment and become part of the tag.
+            // Each detection's comment is parsed separately, to prevent B from including
+            // the text of another detection's comment.
             foreach (var comment in DetectionMinute.Detections.Select(d => d?.Comments))
             {
                 if (string.IsNullOrEmpty(comment))
