@@ -205,10 +205,16 @@ public partial class DetectionMinuteComponent
                 // to explicitly select it if they see it in the audio.
             }
 
-            // If Comments is of the form "AI: A and B", then parse out the B and add it too.
-            if (!string.IsNullOrEmpty(DetectionMinute.Comments))
+            // If a detection's comment is of the form "AI: A and B", then parse out the B and add it too.
+            // Each detection's comment is parsed separately, to prevent B from including
+            // the text of another detection's comment.
+            foreach (var comment in DetectionMinute.Detections.Select(d => d?.Comments))
             {
-                var match = Regex.Match(DetectionMinute.Comments, @"AI:\s*(?<a>.*?)\s*and\s*(?<b>.*)");
+                if (string.IsNullOrEmpty(comment))
+                {
+                    continue;
+                }
+                var match = Regex.Match(comment, @"AI:\s*(?<a>.*?)\s*and\s*(?<b>.*)");
                 if (match.Success)
                 {
                     string b = match.Groups["b"].Value;
