@@ -41,15 +41,26 @@ public class DetectionMinuteTests
     {
         var first = new Detection
         {
-            Id = "first", AudioUri = "audio", SpectrogramUri = "image", Reviewed = true,
-            Moderator = " Alice ", ModelId = "FastAI", Tags = "whale; orca",
-            Comments = "clear calls", GlobalPredictionLabel = "Orca",
+            Id = "first",
+            AudioUri = "audio",
+            SpectrogramUri = "image",
+            Reviewed = true,
+            Moderator = " Alice ",
+            ModelId = "FastAI",
+            Tags = "whale; orca",
+            Comments = "clear calls",
+            GlobalPredictionLabel = "Orca",
             Moderated = new DateTime(2025, 1, 1)
         };
         var second = new Detection
         {
-            Reviewed = false, Moderator = "alice", ModelId = "AudioSet", Tags = "ORCA; vessel",
-            Found = "yes", Comments = "clear calls", GlobalPredictionLabel = "orca",
+            Reviewed = false,
+            Moderator = "alice",
+            ModelId = "AudioSet",
+            Tags = "ORCA; vessel",
+            Found = "yes",
+            Comments = "clear calls",
+            GlobalPredictionLabel = "orca",
             Moderated = new DateTime(2025, 1, 2)
         };
         var third = new Detection { Comments = "boat", GlobalPredictionLabel = "Boat" };
