@@ -18,6 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\AIForOrcas.Client.BL\AIForOrcas.Client.BL.csproj" />
     <ProjectReference Include="..\AIForOrcas.Client.Web\AIForOrcas.Client.Web.csproj" />
   </ItemGroup>
 
