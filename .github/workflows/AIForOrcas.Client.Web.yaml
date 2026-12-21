@@ -42,6 +42,7 @@ jobs:
           filters: |
             src:
               - ModeratorFrontEnd/AIForOrcas/AIForOrcas.Client.Web/**
+              - ModeratorFrontEnd/AIForOrcas/AIForOrcas.Client.Web.Tests.Unit/**
               - ModeratorFrontEnd/AIForOrcas/AIForOrcas.Client.BL/**
               - ModeratorFrontEnd/AIForOrcas/AIForOrcas.Server.BL/**
               - ModeratorFrontEnd/AIForOrcas/AIForOrcas.DTO/**
@@ -62,13 +63,15 @@ jobs:
       - name: Setup .NET Core
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
+          dotnet-version: |
+            ${{ env.DOTNET_VERSION }}
+            8.0.x
       - name: Dependencies
         run: dotnet restore -r ${{ env.DOTNET_RUNTIME }}
       - name: Build
         run: dotnet build --no-restore -c Release -r ${{ env.DOTNET_RUNTIME }}
       - name: Test
-        run: dotnet test --no-restore -r ${{ env.DOTNET_RUNTIME }}
+        run: dotnet test ../AIForOrcas.Client.Web.Tests.Unit/AIForOrcas.Client.Web.Tests.Unit.csproj -c Release
       - name: Publish
         run: dotnet publish --no-restore -c Release -o './${{ env.PUBLISH_DIR }}'
       - name: Artifacts cache
