@@ -1,4 +1,5 @@
-﻿using AIForOrcas.Server.BL.Context;
+﻿using AIForOrcas.DTO.API;
+using AIForOrcas.Server.BL.Context;
 using AIForOrcas.Server.BL.Models.CosmosDB;
 using Microsoft.EntityFrameworkCore;
 using System;
@@ -51,7 +52,7 @@ namespace AIForOrcas.Server.BL.Services
         public IQueryable<Metadata> GetAllWithTag(string tag)
         {
             return _db.Metadata.AsEnumerable()
-                .Where(x => x.tags != null && x.tags.Contains(tag))
+                .Where(x => Detection.GetTagList(x.tags).Contains(tag, StringComparer.OrdinalIgnoreCase))
                 .AsQueryable();
 
         }

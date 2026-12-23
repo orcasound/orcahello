@@ -567,7 +567,7 @@ public class DetectionsController : ControllerBase
                 var working = detectionUpdate.Tags.Replace(",", ";");
 
                 var tagList = new List<string>();
-                tagList.AddRange(working.Split(';').ToList().Select(x => x.Trim()));
+                tagList.AddRange(working.Split(';').ToList().Select(x => Detection.GetStandardTag(x.Trim())));
                 metadata.tags = string.Join(";", tagList);
             }
             else
