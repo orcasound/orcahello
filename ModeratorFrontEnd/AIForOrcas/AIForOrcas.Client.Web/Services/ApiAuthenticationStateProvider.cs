@@ -77,18 +77,20 @@ public class ApiAuthenticationStateProvider : AuthenticationStateProvider
 
         try
         {
-            // Store token in server-side store (SINGLETON - shared across instances)
             var circuitId = _circuitHandler.CircuitId;
             if (string.IsNullOrWhiteSpace(circuitId))
             {
                 _logger.LogWarning("Instance #{InstanceId} has no circuit ID; cannot mark user authenticated", _instanceId);
                 return Task.CompletedTask;
             }
-            _tokenStore.SetToken(circuitId, token);
 
-            // Parse claims and update local state.
+            // Parse claims first so that a malformed token is never stored.
             var claims = ParseClaimsFromJwt(token).ToList();
 
+            // Store token in server-side store (SINGLETON - shared across instances)
+            _tokenStore.SetToken(circuitId, token);
+
+            // Update local state.
             _currentUser = new ClaimsPrincipal(new ClaimsIdentity(claims, "jwt"));
 
             _logger.LogDebug("Instance #{InstanceId} - _currentUser.IsAuthenticated = {IsAuth}",
@@ -139,71 +141,66 @@ public class ApiAuthenticationStateProvider : AuthenticationStateProvider
     {
         var claims = new List<Claim>();
 
-        try
+        var payload = jwt.Split('.')[1];
+        var jsonBytes = ParseBase64WithoutPadding(payload);
+        var keyValuePairs = JsonSerializer.Deserialize<Dictionary<string, object>>(jsonBytes);
+
+        if (keyValuePairs == null)
         {
-            var payload = jwt.Split('.')[1];
-            var jsonBytes = ParseBase64WithoutPadding(payload);
-            var keyValuePairs = JsonSerializer.Deserialize<Dictionary<string, object>>(jsonBytes);
+            throw new JsonException("JWT payload is null.");
+        }
 
-            if (keyValuePairs == null)
+        // Handle groups.
+        if (keyValuePairs.TryGetValue("groups", out object groups) && groups != null)
+        {
+            if (groups.ToString().Trim().StartsWith("["))
             {
-                return claims;
-            }
-
-            // Handle groups.
-            if (keyValuePairs.TryGetValue("groups", out object groups) && groups != null)
-            {
-                if (groups.ToString().Trim().StartsWith("["))
+                var parsedGroups = JsonSerializer.Deserialize<string[]>(groups.ToString());
+                if (parsedGroups != null)
                 {
-                    var parsedGroups = JsonSerializer.Deserialize<string[]>(groups.ToString());
-                    if (parsedGroups != null)
+                    foreach (var parsedGroup in parsedGroups)
                     {
-                        foreach (var parsedGroup in parsedGroups)
-                        {
-                            claims.Add(new Claim("groups", parsedGroup));
-                        }
+                        claims.Add(new Claim("groups", parsedGroup));
                     }
                 }
-                else
-                {
-                    claims.Add(new Claim("groups", groups.ToString()));
-                }
-                keyValuePairs.Remove("groups");
             }
-
-            // Handle roles.
-            if (keyValuePairs.TryGetValue(ClaimTypes.Role, out object roles) && roles != null)
+            else
             {
-                if (roles.ToString().Trim().StartsWith("["))
+                claims.Add(new Claim("groups", groups.ToString()));
+            }
+            keyValuePairs.Remove("groups");
+        }
+
+        // Handle roles.
+        if (keyValuePairs.TryGetValue(ClaimTypes.Role, out object roles) && roles != null)
+        {
+            if (roles.ToString().Trim().StartsWith("["))
+            {
+                var parsedRoles = JsonSerializer.Deserialize<string[]>(roles.ToString());
+                if (parsedRoles != null)
                 {
-                    var parsedRoles = JsonSerializer.Deserialize<string[]>(roles.ToString());
-                    if (parsedRoles != null)
+                    foreach (var parsedRole in parsedRoles)
                     {
-                        foreach (var parsedRole in parsedRoles)
-                        {
-                            claims.Add(new Claim(ClaimTypes.Role, parsedRole));
-                        }
+                        claims.Add(new Claim(ClaimTypes.Role, parsedRole));
                     }
                 }
-                else
-                {
-                    claims.Add(new Claim(ClaimTypes.Role, roles.ToString()));
-                }
-                keyValuePairs.Remove(ClaimTypes.Role);
             }
+            else
+            {
+                claims.Add(new Claim(ClaimTypes.Role, roles.ToString()));
+            }
+            keyValuePairs.Remove(ClaimTypes.Role);
+        }
 
-            claims.AddRange(keyValuePairs.Select(kvp => new Claim(kvp.Key, kvp.Value?.ToString() ?? string.Empty)));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error parsing claims from JWT");
-        }
+        claims.AddRange(keyValuePairs.Select(kvp => new Claim(kvp.Key, kvp.Value?.ToString() ?? string.Empty)));
 
         return claims;
     }
 
     private byte[] ParseBase64WithoutPadding(string base64)
     {
+        // JWTs use the base64url alphabet, which Convert does not accept.
+        base64 = base64.Replace('-', '+').Replace('_', '/');
         switch (base64.Length % 4)
         {
             case 2: base64 += "=="; break;
