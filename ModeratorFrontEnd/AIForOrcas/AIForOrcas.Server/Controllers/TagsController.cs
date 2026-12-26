@@ -34,9 +34,13 @@ public class TagsController : ControllerBase
 
             var uniqueTags = new List<string>();
 
-            rawTags.ForEach(x => uniqueTags.AddRange(x.Split(";")));
+            rawTags.ForEach(x => uniqueTags.AddRange(Detection.GetTagList(x)));
 
-            uniqueTags = uniqueTags.Distinct().OrderBy(x => x).ToList();
+            uniqueTags = uniqueTags
+                .Select(Detection.GetStandardTag)
+                .OrderBy(x => x)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
             return Ok(uniqueTags);
         }
@@ -80,9 +84,13 @@ public class TagsController : ControllerBase
                 return NoContent();
             }
 
+            var newTag = Detection.GetStandardTag(tagUpdate.NewTag);
+
             foreach (var detection in detectionsToUpdate)
             {
-                detection.tags = detection.tags.Replace(tagUpdate.OldTag, tagUpdate.NewTag);
+                detection.tags = string.Join(";", Detection.GetTagList(detection.tags)
+                    .Select(x => x.Equals(tagUpdate.OldTag, StringComparison.OrdinalIgnoreCase) ? newTag : x)
+                    .Distinct(StringComparer.OrdinalIgnoreCase));
             }
 
             await _repository.CommitAsync();
@@ -139,9 +147,8 @@ public class TagsController : ControllerBase
 
             foreach (var detection in detectionsToUpdate)
             {
-                var split = detection.tags.Split(";").ToList();
-                split.Remove(tag);
-                detection.tags = string.Join(";", split);
+                detection.tags = string.Join(";", Detection.GetTagList(detection.tags)
+                .Where(x => !x.Equals(tag, StringComparison.OrdinalIgnoreCase)));
             }
 
             await _repository.CommitAsync();
