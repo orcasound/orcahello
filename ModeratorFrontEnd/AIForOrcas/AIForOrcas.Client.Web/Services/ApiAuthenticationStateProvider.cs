@@ -87,7 +87,7 @@ public class ApiAuthenticationStateProvider : AuthenticationStateProvider
             // Parse claims first so that a malformed token is never stored.
             var claims = ParseClaimsFromJwt(token).ToList();
 
-            // Store token in server-side store (SINGLETON - shared across instances)
+            // Store token in server-side store (SINGLETON - shared across instances).
             _tokenStore.SetToken(circuitId, token);
 
             // Update local state.
