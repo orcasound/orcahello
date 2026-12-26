@@ -36,9 +36,9 @@ This is a .NET Core Blazor-based web site found in the AIForOrcas.Client.Web pro
 - Site Url: https://aifororcas.azurewebsites.net
 - Resource group: AIForOrcas
 - Configuration: Release
-- Target framework: net6.0
-- Deployment mode: Self-contained
-- Target runtime: win-x86
+- Target framework: net10.0
+- Deployment mode: Framework-dependent
+- Build target: win-x86 (the workflow's publish command does not specify a runtime)
 
 ### Deployment
 The AIForOrcas.Server and AIForOrcas.Client.Web projects are built and deployed using GitHub Actions workflows:
