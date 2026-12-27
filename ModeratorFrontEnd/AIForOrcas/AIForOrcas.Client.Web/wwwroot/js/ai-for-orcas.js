@@ -751,7 +751,92 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 }
 
 
-// Set new default font family and font color to mimic Bootstrap's default styling
+// Give Details and Map a same-page history entry. Listen before Blazor so
+// stepping between a dialog and its list does not rerender the current route.
+(function () {
+	var dialog = null;
+
+	window.addEventListener('popstate', function (event) {
+		if (!dialog) {
+			return;
+		}
+		// The history menu can jump past the list. Let Blazor navigate,
+		// but dismiss Bootstrap's backdrop even if the card is removed.
+		if (location.href !== dialog.url || event.state?._index !== dialog.index ||
+			!dialog.panel.isConnected || !dialog.trigger.isConnected) {
+			var panel = dialog.panel;
+			dialog = null;
+			$(panel).modal('hide');
+			return;
+		}
+
+		if (event.state?.detectionDialog === dialog.panel.id) {
+			event.stopImmediatePropagation();
+			dialog.onList = false;
+			dialog.reopening = dialog.visible;
+			if (!dialog.visible) {
+				// Forward needs the same audio or map initialization as a click.
+				dialog.trigger.click();
+			}
+		} else if (!dialog.onList) {
+			event.stopImmediatePropagation();
+			dialog.onList = true;
+			$(dialog.panel).modal('hide');
+		}
+	});
+
+	// jQuery and Bootstrap load after this script. Cards render dynamically.
+	document.addEventListener('DOMContentLoaded', function () {
+		$(document).on('show.bs.modal', '[data-detection-dialog]', function (event) {
+			if (!event.relatedTarget) {
+				return;
+			}
+			var opened = {
+				panel: this,
+				index: history.state?._index,
+				trigger: event.relatedTarget,
+				url: location.href,
+				visible: true,
+				onList: false,
+				reopening: false
+			};
+			dialog = opened;
+			if (history.state?.detectionDialog !== this.id) {
+				history.pushState({ ...history.state, detectionDialog: this.id }, '');
+			}
+
+			// Bootstrap ignores hide during the opening transition. Bind to
+			// the panel so cleanup also runs after it leaves the document.
+			$(this).one('shown.bs.modal', function () {
+				opened.reopening = false;
+				if (dialog !== opened || opened.onList) {
+					$(this).modal('hide');
+				}
+			});
+
+			$(this).one('hidden.bs.modal', function () {
+				if (IsPlayerActive() && this.contains(wavesurfer.container)) {
+					DestroyActivePlayer();
+				}
+				if (dialog !== opened) {
+					return;
+				}
+				opened.visible = false;
+				if (opened.trigger.isConnected) {
+					opened.trigger.focus({ preventScroll: true });
+				}
+				if (history.state?.detectionDialog === this.id) {
+					// Forward during the closing transition reopens the dialog.
+					if (opened.reopening) {
+						opened.trigger.click();
+					} else {
+						history.back();
+					}
+				}
+			});
+		});
+	});
+})();
 
 function OpenSpectrogramModal(event, anchor) {
 	// Ctrl/Cmd/Shift clicks open the details page in a new tab or window instead.
@@ -761,7 +846,7 @@ function OpenSpectrogramModal(event, anchor) {
 
 	DestroyActivePlayer();
 	InitializeModalSpectrogram(anchor.dataset.detectionId, anchor.dataset.audioUri);
-	$(anchor.dataset.modalTarget).modal('show');
+	$(anchor.dataset.modalTarget).modal('show', anchor);
 
 	var containerId = 'modal-' + anchor.dataset.detectionId;
 

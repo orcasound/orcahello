@@ -15,6 +15,17 @@ The basic workflow is as follows:
 - The moderator then listens to these calls and indicates whether it is a confirmed call, a false positive, or an undetermined call; they can also add sortable tags and provide comments.
 - If the call is confirmed, notifications are sent out to the designated subscribers informing them of the presence of whales in the designated area.
 
+### Returning to the candidate list
+
+When Details or Map opens over the list, use the browser's Back button to close it without losing your place. Forward reopens the dialog while the same card is still on the page. Ctrl-click or Command-click Details to open the detection in a separate tab.
+
+To check this behavior, filter the list and scroll to a card below the first screen.
+
+1. Open Details and start playback. Press Back. Check that playback stops, the dialog closes and the same card and filters are still in view.
+2. Press Forward, then Escape. Repeat with Map. Try Back while the dialog is still opening.
+3. Close a dialog with OK, then press Back. It should navigate to the previous page without an extra press.
+4. From the dashboard, go to the list and open Details. Use the browser history menu to jump straight back to the dashboard. Check that it responds to clicks and scrolling.
+
 ## Architecture
 The moderator front end solution has two primary components that are both located in the /ModeratorFrontEnd/AIForOrcas folder:
 
