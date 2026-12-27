@@ -218,11 +218,17 @@
                 .ToList()
             ?? new List<string>();
 
-        // Seconds that a model's annotation offsets are relative to, or null to use the
-        // duration of the clip. The legacy inference writer spread the FastAI and AudioSet
-        // predictions evenly over its hls_polling_interval, whatever the duration of the
-        // clip. This assumes 60 seconds, the interval in the configurations seen. Matched
-        // on the raw ModelId because AIModel gives these and the current model one name.
+        /// <summary>
+        /// Gets the time scale used to place a detection's annotations on the spectrogram.
+        /// </summary>
+        /// <param name="modelId">The raw model ID. The display name groups legacy and current models together.</param>
+        /// <returns>
+        /// 60 seconds for FastAI and AudioSet, or <see langword="null"/> to use the clip duration.
+        /// </returns>
+        /// <remarks>
+        /// The legacy writer spread predictions over the polling interval even on short clips.
+        /// This assumes the 60-second interval in the historical configurations.
+        /// </remarks>
         public static decimal? AnnotationTimeScale(string modelId) =>
             modelId is "FastAI" or "AudioSet" ? 60 : null;
 
