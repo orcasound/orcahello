@@ -22,7 +22,7 @@ jobs:
       matrix:
         include:
           - solution: ModeratorFrontEnd/AIForOrcas/AIForOrcas.slnx
-            dotnet-version: 6.0.x
+            dotnet-version: 10.0.x
           - solution: ModeratorFrontEnd/OrcaHello/OrcaHello.slnx
             dotnet-version: 8.0.x
     steps:
