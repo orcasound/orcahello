@@ -178,6 +178,14 @@ namespace AIForOrcas.DTO.API
         };
 
         /// <summary>
+        /// Get the spelling of a tag used in <see cref="TagHierarchy"/>, or the tag unchanged if it is not listed there.
+        /// </summary>
+        /// <param name="tag">Tag in any casing</param>
+        /// <returns>Tag to store or display</returns>
+        public static string GetStandardTag(string tag) =>
+            TagHierarchy.Keys.FirstOrDefault(key => key.Equals(tag, StringComparison.OrdinalIgnoreCase)) ?? tag;
+
+        /// <summary>
         /// List of suggested tags for the detection based on the machine prediction, the tag hierarchy,
         /// and the most recently moderated detection. Tags that are already in the TagList are not
         /// included in the suggestions.

@@ -125,4 +125,13 @@ public class DetectionMinuteTests
             Assert.AreEqual("orca", detection.Tags);
         }
     }
+
+    [TestMethod]
+    [DataRow("PIGU", "pigu")]
+    [DataRow("j POD", "J pod")]
+    [DataRow("S7", "S7")]
+    public void GetStandardTag_UsesHierarchySpelling(string tag, string expected)
+    {
+        Assert.AreEqual(expected, Detection.GetStandardTag(tag));
+    }
 }
