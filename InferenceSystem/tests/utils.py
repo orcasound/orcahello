@@ -1,7 +1,7 @@
 import json
 import matplotlib
 import torch
-from model.types import DetectionResult
+from orcahello_inference.model.types import DetectionResult
 
 matplotlib.use("Agg")
 from dataclasses import dataclass, field

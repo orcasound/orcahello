@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from urllib.error import URLError
 
 # local
-import spectrogram_visualizer
+from orcahello_inference import spectrogram_visualizer
 
 # third-party
 import ffmpeg
@@ -19,8 +19,8 @@ import yaml
 from azure.cosmos import CosmosClient
 from azure.storage.blob import BlobServiceClient
 from dotenv import load_dotenv
-from model.inference import OrcaHelloSRKWDetectorV1
-from model.types import DetectorInferenceConfig
+from orcahello_inference.model.inference import OrcaHelloSRKWDetectorV1
+from orcahello_inference.model.types import DetectorInferenceConfig
 from opencensus.ext.azure.log_exporter import AzureEventHandler, AzureLogHandler
 from orca_hls_utils.DateRangeHLSStream import DateRangeHLSStream
 from pytz import timezone as pytz_tz

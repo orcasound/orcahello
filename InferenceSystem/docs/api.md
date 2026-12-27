@@ -30,7 +30,7 @@ From `InferenceSystem/`, install the API dependencies and start one worker:
 
 ```bash
 uv sync --no-dev --group api
-MODEL_BACKEND=pytorch uv run --no-sync uvicorn api.app:create_app --factory --app-dir src --host 0.0.0.0 --port 8000 --workers 1
+MODEL_BACKEND=pytorch uv run --no-sync uvicorn orcahello_inference.api.app:create_app --factory --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 On PowerShell, set variables with `$env:MODEL_BACKEND="pytorch"` before running Uvicorn. `MODEL_BACKEND=auto` is also supported; it uses ONNX when an ONNX path and runtime are available, otherwise it falls back to PyTorch.

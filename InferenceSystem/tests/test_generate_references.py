@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from model.audio_frontend import (
+from orcahello_inference.model.audio_frontend import (
     audio_segment_generator,
     featurize_waveform,
     load_processed_waveform,
@@ -69,8 +69,8 @@ class TestGenerateAudioReferences:
             )
 
         # Import fastai_audio modules explicitly here (not at module level)
-        from legacy.fastai_frontend import prepare_audio as fastai_prepare_audio
-        from legacy.fastai_frontend import prepare_audio_mel_raw
+        from orcahello_inference.legacy.fastai_frontend import prepare_audio as fastai_prepare_audio
+        from orcahello_inference.legacy.fastai_frontend import prepare_audio_mel_raw
 
         random.seed(42)  # Fix random seed for reproducible padding
 
@@ -140,7 +140,7 @@ class TestGenerateModelReferences:
 
         # Import FastAI modules explicitly here (not at module level)
         from audio.data import AudioItem
-        from legacy.fastai_inference import FastAIModel
+        from orcahello_inference.legacy.fastai_inference import FastAIModel
 
         wav_name = Path(sample_1min_wav).stem
         audio_ref_file = reference_dir / f"{wav_name}_audio_reference.pt"
@@ -198,8 +198,8 @@ class TestGenerateModelReferences:
             pytest.skip("fastai not available - run in inference-venv to generate references")
 
         # Import FastAI modules explicitly here (not at module level)
-        from legacy.fastai_inference import FastAIModel
-        from model.types import DetectionMetadata, DetectionResult, SegmentPrediction
+        from orcahello_inference.legacy.fastai_inference import FastAIModel
+        from orcahello_inference.model.types import DetectionMetadata, DetectionResult, SegmentPrediction
 
         model = FastAIModel(
             model_path=str(model_dir),

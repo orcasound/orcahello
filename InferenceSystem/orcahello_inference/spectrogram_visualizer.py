@@ -9,8 +9,8 @@ import matplotlib.patheffects
 import matplotlib.pyplot as plt
 import numpy as np
 import soundfile as sf
-from model.audio_frontend import featurize_waveform, load_processed_waveform
-from model.types import DetectorInferenceConfig
+from orcahello_inference.model.audio_frontend import featurize_waveform, load_processed_waveform
+from orcahello_inference.model.types import DetectorInferenceConfig
 
 # Fixed image height matching mel_n_filters for 1:1 pixel-per-bin rendering.
 _VIZ_IMAGE_HEIGHT = 480

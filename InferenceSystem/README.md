@@ -22,7 +22,7 @@ uv sync
 ```
 
 ```python
-from src.model import OrcaHelloSRKWDetectorV1
+from orcahello_inference.model import OrcaHelloSRKWDetectorV1
 
 model = OrcaHelloSRKWDetectorV1.from_pretrained("orcasound/orcahello-srkw-detector-v1")
 result = model.detect_srkw_from_file("audio.wav")
@@ -33,13 +33,50 @@ print(f"Confidence: {result.global_confidence:.2f}")
 
 For more details see [MODEL_CARD.md](model/MODEL_CARD.md) for usage, and [DEVELOPMENT.md](DEVELOPMENT.md#model-inference) for development & convenience scripts.
 
+## Use from Another Python Project
+
+Another uv project can reuse the detector's audio preprocessing and keep its own `src/` directory. Point a path dependency at a recursive clone of this repository:
+
+```toml
+[project]
+name = "dataset-toolkit"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["aifororcas-inference-v1"]
+
+[tool.uv.sources]
+aifororcas-inference-v1 = { path = "../orcahello/InferenceSystem" }
+```
+
+```python
+from orcahello_inference.model.audio_frontend import load_processed_waveform
+from orcahello_inference.model.types import DetectorInferenceConfig
+
+config = DetectorInferenceConfig.from_yaml("../orcahello/InferenceSystem/model/config.yaml")
+waveform, sample_rate = load_processed_waveform("audio.wav", config.as_dict()["audio"])
+```
+
+- Load `model/config.yaml` from the checkout to match the detector's preprocessing. It is not part of the installed package, and `DetectorInferenceConfig()` has different normalization and window defaults.
+- uv may keep the installed copy after source edits. Refresh it with `uv sync --reinstall-package aifororcas-inference-v1`.
+- Only the core dependencies are installed. The API and orchestrator need the dependency groups in this project's `pyproject.toml`, so run them from the checkout.
+
+### Migrating from `src`
+
+The code moved from `src/` to the `orcahello_inference` package. The old paths have no forwarding module. Run the new commands from `InferenceSystem/`.
+
+| Before | After |
+| --- | --- |
+| `from src.model import ...` | `from orcahello_inference.model import ...` |
+| `python src/LiveInferenceOrchestrator.py` | `python -m orcahello_inference.LiveInferenceOrchestrator` |
+| `uvicorn api.app:create_app --factory --app-dir src` | `uvicorn orcahello_inference.api.app:create_app --factory` |
+
 ## Quick Start: Audio Analysis API
 
 The on-demand FastAPI service analyzes uploaded WAV/FLAC audio independently from the live streaming pipeline. See [docs/api.md](docs/api.md) for configuration, local and Docker startup, and request examples.
 
 ## Quick Start: Live Inference Orchestrator
 
-The inference orchestrator streams audio from Orcasound's S3 buckets through the `orca-hls-utils` submodule, runs AI inference on audio clips, and uploads positive detections to the OrcaHello Azure backend (Blob Storage, CosmosDB). Entry point: [src/LiveInferenceOrchestrator.py](src/LiveInferenceOrchestrator.py).
+The inference orchestrator streams audio from Orcasound's S3 buckets through the `orca-hls-utils` submodule, runs AI inference on audio clips, and uploads positive detections to the OrcaHello Azure backend (Blob Storage, CosmosDB). Entry point: [orcahello_inference/LiveInferenceOrchestrator.py](orcahello_inference/LiveInferenceOrchestrator.py).
 
 ```bash
 cd InferenceSystem
@@ -49,7 +86,7 @@ uv sync --group prod
 The model is downloaded automatically from HuggingFace Hub on first use.
 
 ```bash
-uv run python src/LiveInferenceOrchestrator.py \
+uv run python -m orcahello_inference.LiveInferenceOrchestrator \
   --orch_config tests/orch_configs/LiveHLS/LiveHLS_OrcasoundLab.yml \
   --max_live_iterations 2
 ```

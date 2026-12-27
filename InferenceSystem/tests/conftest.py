@@ -2,7 +2,6 @@
 Pytest Configuration and Shared Fixtures for InferenceSystem tests
 """
 
-import sys
 from pathlib import Path
 
 import pytest
@@ -10,10 +9,6 @@ import soundfile as sf
 import torch
 import yaml
 import json
-
-# Add src to path for imports
-SRC_DIR = Path(__file__).parent.parent / "src"
-sys.path.insert(0, str(SRC_DIR))
 
 
 # =============================================================================
@@ -208,7 +203,7 @@ def numerical_tolerance():
 @pytest.fixture
 def model_v1(v1_config):
     """Create OrcaHelloSRKWDetectorV1 model instance with default config"""
-    from model.inference import OrcaHelloSRKWDetectorV1
+    from orcahello_inference.model.inference import OrcaHelloSRKWDetectorV1
 
     model = OrcaHelloSRKWDetectorV1.from_pretrained("orcasound/orcahello-srkw-detector-v1", config=v1_config)
     model.eval()

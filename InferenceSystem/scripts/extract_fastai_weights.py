@@ -38,10 +38,10 @@ def _patched_torch_load(*args, **kwargs):
 
 torch.load = _patched_torch_load
 
-# Add src to path
+# Add the InferenceSystem root; the FastAI environment does not install this package.
 SCRIPT_DIR = Path(__file__).parent
 ROOT_DIR = SCRIPT_DIR.parent
-sys.path.insert(0, str(ROOT_DIR / "src"))
+sys.path.insert(0, str(ROOT_DIR))
 
 # Model download URL
 FASTAI_MODEL_URL = "https://trainedproductionmodels.blob.core.windows.net/dnnmodel/11-15-20.FastAI.R1-12.zip"
@@ -240,9 +240,9 @@ def extract_weights(
     # Verify the conversion by loading into OrcaHelloSRKWDetectorV1
     print("\n=== Verifying Load ===")
     # Import using direct path since we're in scripts/
-    sys.path.insert(0, str(ROOT_DIR / "src"))
-    from model.inference import OrcaHelloSRKWDetectorV1
-    from model.types import DetectorInferenceConfig
+    sys.path.insert(0, str(ROOT_DIR))
+    from orcahello_inference.model.inference import OrcaHelloSRKWDetectorV1
+    from orcahello_inference.model.types import DetectorInferenceConfig
 
     config = DetectorInferenceConfig().as_dict()
     test_model = OrcaHelloSRKWDetectorV1(config)

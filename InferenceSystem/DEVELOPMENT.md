@@ -35,7 +35,7 @@ For model weights, either:
 ### Module Structure
 
 ```
-src/model/
+orcahello_inference/model/
 ├── __init__.py           # Public exports
 ├── inference.py          # OrcaHelloSRKWDetectorV1 model class
 ├── audio_frontend.py     # AudioPreprocessor for mel spectrogram generation
@@ -160,6 +160,9 @@ Tests are organized into three categories:
 uv run pytest tests/test_model_inference.py::TestOrcaHelloSRKWDetectorUnit -v
 uv run pytest tests/test_audio_preprocessing.py::TestAudioPreprocessingUnit -v
 
+# Packaging check: import the installed package from a separate project (no model or network)
+uv run --no-sync pytest tests/test_api.py -k own_src_package -v
+
 # Parity tests (use pre-committed reference files in tests/reference_outputs/)
 uv run pytest tests/test_model_inference.py::TestParityChecks -v
 ```
@@ -175,7 +178,7 @@ Tests run via `.github/workflows/InferenceSystem.yaml`.
 
 ## Inference Orchestrator
 
-See [README.md](README.md#quick-start-live-inference-orchestrator) for a quick start on running the orchestrator locally. The entry point is [src/LiveInferenceOrchestrator.py](src/LiveInferenceOrchestrator.py), which uses the `orca-hls-utils` submodule to read HLS audio from Orcasound's S3 buckets, runs the SRKW detector model on each clip, and uploads positive detections to the OrcaHello Azure backend.
+See [README.md](README.md#quick-start-live-inference-orchestrator) for a quick start on running the orchestrator locally. The entry point is [orcahello_inference/LiveInferenceOrchestrator.py](orcahello_inference/LiveInferenceOrchestrator.py), which uses the `orca-hls-utils` submodule to read HLS audio from Orcasound's S3 buckets, runs the SRKW detector model on each clip, and uploads positive detections to the OrcaHello Azure backend.
 
 In production:
 * The orchestrator runs as a Docker container deployed to Azure Kubernetes Service (AKS). 

@@ -42,14 +42,14 @@ This model detects the presence of Southern Resident Killer Whale (SRKW) calls i
 
 ## Usage
 
-Follow setup instructions in the code linked above. Then use module `src` as follows below:
+Follow setup instructions in the code linked above. Then use the `orcahello_inference` package as follows below:
 
 ### Quick Start: Detection in audio file
 
 Internally handles audio pre-processing into segments and batched inference.
 
 ```python
-from src.model_v1 import OrcaHelloSRKWDetectorV1
+from orcahello_inference.model import OrcaHelloSRKWDetectorV1
 
 model = OrcaHelloSRKWDetectorV1.from_pretrained("orcasound/orcahello-srkw-detector-v1")
 result = model.detect_srkw_from_file("audio.wav")
@@ -64,8 +64,8 @@ print(f"Segment predictions: {result.segment_predictions}")
 For fine-grained control over audio preprocessing and per-segment predictions.
 
 ```python
-from src.model_v1 import OrcaHelloSRKWDetectorV1, DetectorInferenceConfig
-from src.model_v1.audio_frontend import AudioPreprocessor
+from orcahello_inference.model import OrcaHelloSRKWDetectorV1, DetectorInferenceConfig
+from orcahello_inference.model.audio_frontend import AudioPreprocessor
 
 # Load configuration
 config = DetectorInferenceConfig.from_yaml("config.yaml")

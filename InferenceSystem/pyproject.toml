@@ -57,6 +57,13 @@ dev = [
     "pytest-cov==7.0.0",
 ]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["orcahello_inference"]
+
 [tool.uv.sources]
 orca-hls-utils = { path = "orca-hls-utils" }
 

@@ -7,8 +7,8 @@ from typing import Any, Callable
 
 import numpy as np
 
-from model.prediction import run_file_inference
-from model.types import DetectionResult, DetectorInferenceConfig
+from orcahello_inference.model.prediction import run_file_inference
+from orcahello_inference.model.types import DetectionResult, DetectorInferenceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ def load_inference_config(settings: Any) -> DetectorInferenceConfig:
 
 
 def load_pytorch_engine(settings: Any) -> PyTorchInferenceEngine:
-    from model.inference import OrcaHelloSRKWDetectorV1
+    from orcahello_inference.model.inference import OrcaHelloSRKWDetectorV1
 
     config = load_inference_config(settings)
     model = OrcaHelloSRKWDetectorV1.from_pretrained(
