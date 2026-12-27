@@ -755,8 +755,33 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 // stepping between a dialog and its list does not rerender the current route.
 (function () {
 	var dialog = null;
+	var pendingBack = null;
+	var activeModal = null;
+
+	function reopen(opened) {
+		if (dialog !== opened || opened.onList || opened.visible ||
+			!opened.trigger.isConnected || !opened.panel.isConnected) {
+			return;
+		}
+		// Forward can arrive while Show Links is opening or closing.
+		// Let Bootstrap finish releasing its focus trap and backdrop first.
+		if (activeModal?.isConnected) {
+			var other = $(activeModal);
+			function dismiss() { other.modal('hide'); }
+			other.one('shown.bs.modal', dismiss);
+			other.one('hidden.bs.modal', function () {
+				other.off('shown.bs.modal', dismiss);
+				reopen(opened);
+			});
+			dismiss();
+			return;
+		}
+		opened.trigger.click();
+	}
 
 	window.addEventListener('popstate', function (event) {
+		var returning = pendingBack;
+		pendingBack = null;
 		if (!dialog) {
 			return;
 		}
@@ -770,13 +795,26 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			return;
 		}
 
+		// A new dialog may have opened before the previous close reached
+		// the list. Only now is it safe to create its history entry.
+		if (returning && returning !== dialog && !event.state?.detectionDialog) {
+			event.stopImmediatePropagation();
+			if (dialog.visible) {
+				history.pushState({ ...history.state, detectionDialog: dialog.panel.id }, '');
+			} else {
+				dialog = returning;
+				dialog.onList = true;
+			}
+			return;
+		}
+
 		if (event.state?.detectionDialog === dialog.panel.id) {
 			event.stopImmediatePropagation();
 			dialog.onList = false;
 			dialog.reopening = dialog.visible;
 			if (!dialog.visible) {
 				// Forward needs the same audio or map initialization as a click.
-				dialog.trigger.click();
+				reopen(dialog);
 			}
 		} else if (!dialog.onList) {
 			event.stopImmediatePropagation();
@@ -787,8 +825,17 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 
 	// jQuery and Bootstrap load after this script. Cards render dynamically.
 	document.addEventListener('DOMContentLoaded', function () {
-		$(document).on('show.bs.modal', '[data-detection-dialog]', function (event) {
-			if (!event.relatedTarget) {
+		$(document).on('show.bs.modal', '.modal', function (event) {
+			if (event.isDefaultPrevented()) {
+				return;
+			}
+			activeModal = this;
+			$(this).one('hidden.bs.modal', function () {
+				if (activeModal === this) {
+					activeModal = null;
+				}
+			});
+			if (!this.hasAttribute('data-detection-dialog') || !event.relatedTarget) {
 				return;
 			}
 			var opened = {
@@ -800,8 +847,14 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 				onList: false,
 				reopening: false
 			};
+			// Scope the pending traversal to the entry being dismissed. A
+			// route change can replace that entry without firing popstate.
+			if (pendingBack && (pendingBack.url !== opened.url || pendingBack.index !== opened.index ||
+				history.state?.detectionDialog !== pendingBack.panel.id)) {
+				pendingBack = null;
+			}
 			dialog = opened;
-			if (history.state?.detectionDialog !== this.id) {
+			if (!pendingBack && history.state?.detectionDialog !== this.id) {
 				history.pushState({ ...history.state, detectionDialog: this.id }, '');
 			}
 
@@ -825,11 +878,12 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 				if (opened.trigger.isConnected) {
 					opened.trigger.focus({ preventScroll: true });
 				}
-				if (history.state?.detectionDialog === this.id) {
+				if (!pendingBack && history.state?.detectionDialog === this.id) {
 					// Forward during the closing transition reopens the dialog.
 					if (opened.reopening) {
-						opened.trigger.click();
+						reopen(opened);
 					} else {
+						pendingBack = opened;
 						history.back();
 					}
 				}

@@ -25,6 +25,8 @@ To check this behavior, filter the list and scroll to a card below the first scr
 2. Press Forward, then Escape. Repeat with Map. Try Back while the dialog is still opening.
 3. Close a dialog with OK, then press Back. It should navigate to the previous page without an extra press.
 4. From the dashboard, go to the list and open Details. Use the browser history menu to jump straight back to the dashboard. Check that it responds to clicks and scrolling.
+5. Open Details, press Back, open Show Links and press Forward. Only Details should remain open. Press Back and check that the list scrolls again.
+6. Close Details and immediately open Map. Check that Map stays open and that Back closes it without leaving the list.
 
 ## Architecture
 The moderator front end solution has two primary components that are both located in the /ModeratorFrontEnd/AIForOrcas folder:
