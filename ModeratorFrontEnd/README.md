@@ -40,6 +40,15 @@ This is a .NET Core Blazor-based web site found in the AIForOrcas.Client.Web pro
 - Deployment mode: Framework-dependent
 - Build target: win-x86 (the workflow's publish command does not specify a runtime)
 
+#### Detection bars on short clips
+The bars over the spectrogram show roughly where a model reported a possible call. They are not confirmed calls or exact times.
+
+The legacy inference writer (`modelId` exactly `FastAI` or `AudioSet`) spread its predictions evenly over its `hls_polling_interval`, even when missing data made the clip shorter. The web site places those bars on a 60 second scale, assuming the 60 second interval used in the configurations seen. For example, on a 45 second clip a `FastAI` offset of 40 starts two thirds of the way across the image (40 / 60), about 30 seconds into the audio.
+
+Bars from other models are placed using the measured duration of the clip, or 60 seconds if the audio metadata fails to load.
+
+To check this by hand, open the page of a `FastAI` detection whose clip is shorter than 60 seconds. On the card and in Details, each bar should start at its stored offset divided by 60, and none should run past the right edge. Then open a detection from the current model and check that each bar starts at its offset divided by the clip duration.
+
 ### Deployment
 The AIForOrcas.Server and AIForOrcas.Client.Web projects are built and deployed using GitHub Actions workflows:
 * [AIForOrcas.Server.yaml](/.github/workflows/AIForOrcas.Server.yaml)

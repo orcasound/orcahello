@@ -82,6 +82,32 @@ public class DetectionMinuteTests
     }
 
     [TestMethod]
+    [DataRow("FastAI")]
+    [DataRow("AudioSet")]
+    public void AnnotationTimeScale_LegacyModels_IsSixtySeconds(string modelId)
+    {
+        Assert.AreEqual(60m, DetectionMinute.AnnotationTimeScale(modelId));
+    }
+
+    [TestMethod]
+    [DataRow("orcasound/orcahello-srkw-detector-v1.030926")]
+    [DataRow("davethaler/whale-call-detector")]
+    [DataRow("OrcaHello")]
+    [DataRow("fastai")]
+    [DataRow("FastAI-2")]
+    [DataRow("")]
+    public void AnnotationTimeScale_OtherModels_UseTheClipDuration(string modelId)
+    {
+        Assert.IsNull(DetectionMinute.AnnotationTimeScale(modelId));
+    }
+
+    [TestMethod]
+    public void AnnotationTimeScale_NoModelId_UsesTheClipDuration()
+    {
+        Assert.IsNull(DetectionMinute.AnnotationTimeScale(null));
+    }
+
+    [TestMethod]
     public void Annotations_AreCopiedAndSortedByStartThenEnd()
     {
         var later = new Annotation { Id = 1, StartTime = 3, EndTime = 4, Confidence = 90, Label = "orca" };
