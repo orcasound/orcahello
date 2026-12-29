@@ -849,10 +849,28 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		return history.length > history.state.lengthAtDialog || window.navigation?.canGoForward;
 	}
 
-	function returnToList() {
-		pendingBack = here();
+	function returnToList(entry = here()) {
+		var pending = { entry, length: history.length };
+		pendingBack = pending;
 		history.back();
+		if (!window.navigation) {
+			// A same-turn route change can be lost by the time popstate
+			// restores the list URL and history length. Check before traversal.
+			queueMicrotask(function () {
+				if (pendingBack === pending && !sameList(here(), entry)) {
+					pending.interrupted = true;
+				}
+			});
+		}
 	}
+
+	// Blazor can navigate before the asynchronous Back arrives, even while
+	// keeping the same card on screen. A push or replace emits no popstate.
+	window.navigation?.addEventListener('currententrychange', function (event) {
+		if (pendingBack && (event.navigationType === 'push' || event.navigationType === 'replace')) {
+			pendingBack.interrupted = true;
+		}
+	});
 
 	// The browser has just restored the list's earlier scroll, or is about to.
 	// Bootstrap also restores focus to the Map link when its fade ends. Wait
@@ -943,7 +961,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 
 	window.addEventListener('popstate', function (event) {
 		var from = position;
-		var returning = pendingBack;
+		var pending = pendingBack;
 		var scroll = cardScroll;
 		position = here();
 		pendingBack = null;
@@ -990,8 +1008,16 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			return;
 		}
 
-		// This script went back to the list, which is already showing.
-		if (returning && sameList(position, returning)) {
+		if (pending && sameList(position, pending.entry)) {
+			// Without the Navigation API a change in history length can still
+			// reveal an intervening push. Let Blazor restore the list in that case.
+			if (pending.interrupted || history.length !== pending.length) {
+				if (dialog) {
+					dropDialog();
+				}
+				return;
+			}
+			var returning = pending.entry;
 			event.stopImmediatePropagation();
 			if (dialog?.visible && dialog !== returning) {
 				// A new dialog opened before the previous close reached the
@@ -1057,8 +1083,8 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			};
 			// Scope the pending traversal to the entry being dismissed. A
 			// route change can replace that entry without firing popstate.
-			if (pendingBack && (!sameList(pendingBack, opened) ||
-				history.state?.detectionDialog !== pendingBack.dialogId)) {
+			if (pendingBack && (!sameList(pendingBack.entry, opened) ||
+				history.state?.detectionDialog !== pendingBack.entry.dialogId)) {
 				pendingBack = null;
 			}
 			dialog = opened;
@@ -1097,8 +1123,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 					if (opened.reopening) {
 						reopen(opened);
 					} else {
-						pendingBack = opened;
-						history.back();
+						returnToList(opened);
 					}
 				}
 			});
