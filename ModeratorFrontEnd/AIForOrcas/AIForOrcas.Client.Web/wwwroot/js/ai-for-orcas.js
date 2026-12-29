@@ -777,17 +777,14 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 }
 
 
-// Give Details and Map a same-page history entry. Listen before Blazor so
-// stepping between a dialog and its list does not rerender the current route.
+// Give Details and Map a same-page history entry. Blazor receives every popstate.
 (function () {
 	var dialog = null;
 	var pendingBack = null;
 	var activeModal = null;
 	// Detection panels from show until hidden, including both transitions.
 	var showing = new WeakSet();
-	// The entry this script last saw. Blazor's own pushes go unseen, but a push
-	// from the list discards the dialog's entry. So if the list was seen last when
-	// a dialog's entry is reached, the list is still showing.
+	// Remember the last entry to choose which way to skip an obsolete dialog.
 	var position = here();
 
 	function here() {
@@ -821,7 +818,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 	function isWaitingToReopen(opened) {
 		var entry = here();
 		return dialog === opened && !opened.visible &&
-			sameList(entry, opened) && entry.dialogId === opened.dialogId;
+			sameDialogEntry(entry, opened);
 	}
 
 	function dropDialog() {
@@ -849,6 +846,10 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		return history.length > history.state.lengthAtDialog || window.navigation?.canGoForward;
 	}
 
+	function sameDialogEntry(a, b) {
+		return sameList(a, b) && a.dialogId === b.dialogId;
+	}
+
 	function returnToList(entry = here()) {
 		var pending = { entry, length: history.length };
 		pendingBack = pending;
@@ -857,7 +858,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			// A same-turn route change can be lost by the time popstate
 			// restores the list URL and history length. Check before traversal.
 			queueMicrotask(function () {
-				if (pendingBack === pending && !sameList(here(), entry)) {
+				if (pendingBack === pending && !sameDialogEntry(here(), entry)) {
 					pending.interrupted = true;
 				}
 			});
@@ -959,7 +960,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		$(panel).one('hidden.bs.modal', function () { observer.disconnect(); });
 	}
 
-	window.addEventListener('popstate', function (event) {
+	window.addEventListener('popstate', function () {
 		var from = position;
 		var pending = pendingBack;
 		var scroll = cardScroll;
@@ -967,8 +968,17 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		pendingBack = null;
 		cardScroll = null;
 
-		// The history menu can jump past the list. Let Blazor navigate,
-		// but dismiss Bootstrap's backdrop even if the card is removed.
+		// An intervening route can leave the old card connected. Discard its
+		// pending return before Forward can reopen it or a new dialog can inherit it.
+		// History length catches some pushes without the Navigation API.
+		if (pending && (pending.interrupted || history.length !== pending.length)) {
+			pending = null;
+			if (dialog) {
+				dropDialog();
+			}
+		}
+
+		// A history jump past the list must also dismiss Bootstrap's backdrop.
 		if (dialog && !(sameList(position, dialog) && dialog.panel.isConnected)) {
 			dropDialog();
 		}
@@ -976,7 +986,6 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		if (position.dialogId) {
 			if (dialog && dialog.dialogId === position.dialogId && hasSameCard(dialog)) {
 				if (dialog.onList) {
-					event.stopImmediatePropagation();
 					dialog.onList = false;
 					dialog.reopening = dialog.visible;
 					if (!dialog.visible) {
@@ -995,12 +1004,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			if (dialog) {
 				dropDialog();
 			}
-			// Blazor needs this event unless the list is already showing.
-			var fromList = sameList(from, position) && !from.dialogId;
-			if (fromList) {
-				event.stopImmediatePropagation();
-			}
-			if (fromList && hasLaterPage()) {
+			if (!from.dialogId && sameList(from, position) && hasLaterPage()) {
 				history.forward();
 			} else {
 				returnToList();
@@ -1009,16 +1013,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		}
 
 		if (pending && sameList(position, pending.entry)) {
-			// Without the Navigation API a change in history length can still
-			// reveal an intervening push. Let Blazor restore the list in that case.
-			if (pending.interrupted || history.length !== pending.length) {
-				if (dialog) {
-					dropDialog();
-				}
-				return;
-			}
 			var returning = pending.entry;
-			event.stopImmediatePropagation();
 			if (dialog?.visible && dialog !== returning) {
 				// A new dialog opened before the previous close reached the
 				// list. Only now is it safe to create its history entry.
@@ -1034,7 +1029,6 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		}
 
 		if (dialog && !dialog.onList) {
-			event.stopImmediatePropagation();
 			dialog.onList = true;
 			// Back can cancel Forward before the panel has even started to show.
 			repeatCardScroll(scroll, dialog.visible ? dialog.panel : null);
@@ -1083,8 +1077,7 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			};
 			// Scope the pending traversal to the entry being dismissed. A
 			// route change can replace that entry without firing popstate.
-			if (pendingBack && (!sameList(pendingBack.entry, opened) ||
-				history.state?.detectionDialog !== pendingBack.entry.dialogId)) {
+			if (pendingBack && !sameDialogEntry(pendingBack.entry, here())) {
 				pendingBack = null;
 			}
 			dialog = opened;
