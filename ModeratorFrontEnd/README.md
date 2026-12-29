@@ -17,7 +17,7 @@ The basic workflow is as follows:
 
 ### Returning to the candidate list
 
-When Details or Map opens over the list, use the browser's Back button to close it without losing your place. Forward reopens the dialog while the same card is still on the page. Ctrl-click or Command-click Details to open the detection in a separate tab.
+When Details or Map opens over the list, use the browser's Back button to close it without losing your place. Forward reopens the dialog until you leave the list or its card is replaced. Ctrl-click or Command-click Details to open the detection in a separate tab.
 
 To check this behavior, filter the list and scroll to a card below the first screen.
 
@@ -26,7 +26,13 @@ To check this behavior, filter the list and scroll to a card below the first scr
 3. Close a dialog with OK, then press Back. It should navigate to the previous page without an extra press.
 4. From the dashboard, go to the list and open Details. Use the browser history menu to jump straight back to the dashboard. Check that it responds to clicks and scrolling.
 5. Open Details, press Back, open Show Links and press Forward. Only Details should remain open. Press Back and check that the list scrolls again.
-6. Close Details and immediately open Map. Check that Map stays open and that Back closes it without leaving the list.
+6. Close Details and immediately open Map. Check that Map stays open, that the list does not scroll behind it and that Back closes it without leaving the list.
+7. From the dashboard, go to the list, open Details and press Back. Change the page or filter so the card is gone, then press Forward. No dialog should open. Open and close Details on another card, then press Back once. It should return to the dashboard. Repeat with a submitted card instead of a filter, and by going back to the dashboard and forward twice.
+8. Open Details and, before it appears, use the browser history menu to jump to the dashboard. Details should not appear over the dashboard, and the console should show no errors.
+9. Open Details and press Back. Open Show Links and, while it is still opening, press Forward and then Back. Show Links should stay open.
+10. Open Details, then enter another site's address in the same tab. Press Back. If the list reloads, no dialog should be open and one more Back should return to the page before the list. Check that Forward can still reach the other site. In a tab with a very long history (about 50 pages), Forward may return to the list instead. Use the browser history menu to reach the later page.
+11. On a slow connection, submit a card and open its Details before the list reloads. Repeat with Details on a later card. When the list reloads, Details should close by itself, its audio should stop and the next card should stay in view. Open Details on the next card and check that its ID, spectrogram and audio match.
+12. From another site, go to the list and open Details. Return to the other site, then use the browser history menu to jump straight to the last list entry. If the list reloads, no dialog should be open. Press Forward. The list should stay in view, and one Back should return to the other site.
 
 ## Architecture
 The moderator front end solution has two primary components that are both located in the /ModeratorFrontEnd/AIForOrcas folder:

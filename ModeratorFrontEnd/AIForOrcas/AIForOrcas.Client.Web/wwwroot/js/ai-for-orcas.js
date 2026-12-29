@@ -387,7 +387,8 @@ function IsPlayerActive() {
 }
 
 function ResizeActivePlayer() {
-	if (wavesurfer.container != undefined) {
+	// The image can be gone, or belong to another detection, after a list reload.
+	if (wavesurfer.container != undefined && $("#spectrogram-" + wavesurfer.containerId).length > 0) {
 		spectrogram = new Spectrogram(wavesurfer.containerId);
 		AdjustSizes(spectrogram);
 		// Redraw now instead of waiting for wavesurfer's debounced responsive
@@ -421,6 +422,11 @@ function InitializeModalSpectrogram(modalId, audioUrl) {
 		DestroyActivePlayer();
 	}
 
+	// On a slow connection, Play can arrive after its card has left the page.
+	if ($("#spectrogram-" + containerId).length === 0) {
+		return;
+	}
+
 	var spectrogram = new Spectrogram(containerId);
 
 	// The detector shades are drawn over the spectrogram image by
@@ -443,6 +449,10 @@ function InitializeModalSpectrogram(modalId, audioUrl) {
 
 	wavesurfer.containerId = containerId;
 
+	// A dialog reused for another detection can still show the last player's state.
+	ResetPlayButton();
+	ResetElapsedTime();
+	ResetDuration();
 	SetPlayButtonToSpinner();
 
 	wavesurfer.load(audioUrl);
@@ -475,6 +485,15 @@ function InitializeModalSpectrogram(modalId, audioUrl) {
 }
 
 function ToggleModalSpectrogram() {
+
+	// Play can also arrive after its dialog has closed. Do not play unseen audio.
+	var panel = wavesurfer.container?.closest('.modal');
+	if (!panel?.classList.contains('show')) {
+		if (panel) {
+			DestroyActivePlayer();
+		}
+		return;
+	}
 
 	if (wavesurfer.isPlaying()) {
 		SetPauseButtonToPlay();
@@ -629,6 +648,10 @@ function DrawRegionShades(detectionId, audioUrl, regionsJson) {
 	});
 }
 
+// The latest ScrollCardIntoView request made on a dialog's history entry. A new
+// object each time, so two requests for the same card can be told apart.
+var cardScroll = null;
+
 // After a submit re-renders the list, open the next candidate at its card top,
 // spectrogram first, instead of wherever the previous card left the scroll.
 function ScrollCardIntoView(detectionId) {
@@ -641,6 +664,9 @@ function ScrollCardIntoView(detectionId) {
 		card.classList.remove('detection-split');
 		card.scrollIntoView({ block: 'start' });
 	}
+
+	// Going back from the dialog's entry restores the list's earlier scroll.
+	cardScroll = card && history.state?.detectionDialog ? { detectionId: detectionId } : null;
 }
 
 // Touch on a card spectrogram that has no player yet: create the player and
@@ -757,17 +783,127 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 	var dialog = null;
 	var pendingBack = null;
 	var activeModal = null;
+	// Detection panels from show until hidden, including both transitions.
+	var showing = new WeakSet();
+	// The entry this script last saw. Blazor's own pushes go unseen, but a push
+	// from the list discards the dialog's entry. So if the list was seen last when
+	// a dialog's entry is reached, the list is still showing.
+	var position = here();
+
+	function here() {
+		return {
+			url: location.href,
+			index: history.state?._index ?? 0,
+			dialogId: history.state?.detectionDialog
+		};
+	}
+
+	// A dialog's entry has the same URL and Blazor index as the list below it.
+	function sameList(a, b) {
+		return a.url === b.url && a.index === b.index;
+	}
+
+	// Blazor can reuse a card's elements for another detection.
+	function hasSamePanel(opened) {
+		return opened.panel.isConnected && opened.panel.id === opened.dialogId;
+	}
+
+	function hasSameCard(opened) {
+		return hasSamePanel(opened) && opened.trigger.isConnected;
+	}
+
+	function destroyPlayerIn(panel) {
+		if (IsPlayerActive() && panel.contains(wavesurfer.container)) {
+			DestroyActivePlayer();
+		}
+	}
+
+	function isWaitingToReopen(opened) {
+		var entry = here();
+		return dialog === opened && !opened.visible &&
+			sameList(entry, opened) && entry.dialogId === opened.dialogId;
+	}
+
+	function dropDialog() {
+		var panel = dialog.panel;
+		dialog = null;
+		$(panel).modal('hide');
+	}
+
+	function addEntry(opened) {
+		var state = { ...history.state, detectionDialog: opened.dialogId };
+		// Take over an entry left by another dialog instead of stacking on it.
+		if (history.state?.detectionDialog) {
+			history.replaceState(state, '');
+		} else {
+			history.pushState(state, '');
+			// A new entry is always the last one. If the history is longer when the
+			// entry is reached again, another page follows it.
+			history.replaceState({ ...state, lengthAtDialog: history.length }, '');
+		}
+		position = here();
+	}
+
+	// Browsers cap the history length, so also ask the Navigation API if there is one.
+	function hasLaterPage() {
+		return history.length > history.state.lengthAtDialog || window.navigation?.canGoForward;
+	}
+
+	function returnToList() {
+		pendingBack = here();
+		history.back();
+	}
+
+	// The browser has just restored the list's earlier scroll, or is about to.
+	// Bootstrap also restores focus to the Map link when its fade ends. Wait
+	// for both before repeating the portal's request for the next card.
+	function repeatCardScroll(scroll, closingPanel) {
+		if (!scroll) {
+			return;
+		}
+		var list = position;
+		cardScroll = scroll;
+		if (closingPanel) {
+			$(closingPanel).one('hidden.bs.modal', function () {
+				requestAnimationFrame(restore);
+			});
+		} else {
+			requestAnimationFrame(restore);
+		}
+
+		function restore() {
+			// A newer request or another dialog replaces this one.
+			if (cardScroll !== scroll) {
+				return;
+			}
+			cardScroll = null;
+			var entry = here();
+			if (position === list && sameList(entry, list) && !entry.dialogId) {
+				ScrollCardIntoView(scroll.detectionId);
+			}
+		}
+	}
 
 	function reopen(opened) {
-		if (dialog !== opened || opened.onList || opened.visible ||
-			!opened.trigger.isConnected || !opened.panel.isConnected) {
+		if (!isWaitingToReopen(opened)) {
+			return;
+		}
+		// The list can reload while another modal is closing.
+		if (!hasSameCard(opened)) {
+			dialog = null;
+			returnToList();
 			return;
 		}
 		// Forward can arrive while Show Links is opening or closing.
 		// Let Bootstrap finish releasing its focus trap and backdrop first.
 		if (activeModal?.isConnected) {
 			var other = $(activeModal);
-			function dismiss() { other.modal('hide'); }
+			function dismiss() {
+				// Back can cancel Forward before the other modal finishes opening.
+				if (isWaitingToReopen(opened)) {
+					other.modal('hide');
+				}
+			}
 			other.one('shown.bs.modal', dismiss);
 			other.one('hidden.bs.modal', function () {
 				other.off('shown.bs.modal', dismiss);
@@ -779,49 +915,120 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 		opened.trigger.click();
 	}
 
-	window.addEventListener('popstate', function (event) {
-		var returning = pendingBack;
-		pendingBack = null;
-		if (!dialog) {
-			return;
+	// A list reload, such as after Submit, can remove an open panel or reuse it for
+	// another detection. Close it, so one recording cannot play under another's name.
+	function closeWhenReplaced(opened) {
+		var panel = opened.panel;
+		var observer = new MutationObserver(function () {
+			if (hasSamePanel(opened)) {
+				return;
+			}
+			// Bootstrap shows a panel after its backdrop has faded in, and moves a
+			// panel without a parent to the body. Give it one outside the document
+			// so it cannot appear over the next page.
+			if (!panel.parentNode) {
+				document.createElement('div').appendChild(panel);
+			}
+			destroyPlayerIn(panel);
+			// Ignored while the panel is opening; shown.bs.modal checks again.
+			$(panel).modal('hide');
+		});
+		observer.observe(panel, { attributeFilter: ['id'] });
+		// Direct children only, on each ancestor, since any of them can be removed.
+		for (var node = panel.parentNode; node; node = node.parentNode) {
+			observer.observe(node, { childList: true });
 		}
+		$(panel).one('hidden.bs.modal', function () { observer.disconnect(); });
+	}
+
+	window.addEventListener('popstate', function (event) {
+		var from = position;
+		var returning = pendingBack;
+		var scroll = cardScroll;
+		position = here();
+		pendingBack = null;
+		cardScroll = null;
+
 		// The history menu can jump past the list. Let Blazor navigate,
 		// but dismiss Bootstrap's backdrop even if the card is removed.
-		if (location.href !== dialog.url || event.state?._index !== dialog.index ||
-			!dialog.panel.isConnected || !dialog.trigger.isConnected) {
-			var panel = dialog.panel;
-			dialog = null;
-			$(panel).modal('hide');
-			return;
+		if (dialog && !(sameList(position, dialog) && dialog.panel.isConnected)) {
+			dropDialog();
 		}
 
-		// A new dialog may have opened before the previous close reached
-		// the list. Only now is it safe to create its history entry.
-		if (returning && returning !== dialog && !event.state?.detectionDialog) {
-			event.stopImmediatePropagation();
-			if (dialog.visible) {
-				history.pushState({ ...history.state, detectionDialog: dialog.panel.id }, '');
+		if (position.dialogId) {
+			if (dialog && dialog.dialogId === position.dialogId && hasSameCard(dialog)) {
+				if (dialog.onList) {
+					event.stopImmediatePropagation();
+					dialog.onList = false;
+					dialog.reopening = dialog.visible;
+					if (!dialog.visible) {
+						// Forward needs the same audio or map initialization as a click.
+						reopen(dialog);
+					}
+					return;
+				}
+				// A reload can delay popstate until a new dialog is open on this entry.
+				if (dialog.visible) {
+					return;
+				}
+			}
+			// The entry has no dialog to show. Keep moving so the moderator is not
+			// left on an entry that looks the same as the list.
+			if (dialog) {
+				dropDialog();
+			}
+			// Blazor needs this event unless the list is already showing.
+			var fromList = sameList(from, position) && !from.dialogId;
+			if (fromList) {
+				event.stopImmediatePropagation();
+			}
+			if (fromList && hasLaterPage()) {
+				history.forward();
 			} else {
-				dialog = returning;
-				dialog.onList = true;
+				returnToList();
 			}
 			return;
 		}
 
-		if (event.state?.detectionDialog === dialog.panel.id) {
+		// This script went back to the list, which is already showing.
+		if (returning && sameList(position, returning)) {
 			event.stopImmediatePropagation();
-			dialog.onList = false;
-			dialog.reopening = dialog.visible;
-			if (!dialog.visible) {
-				// Forward needs the same audio or map initialization as a click.
-				reopen(dialog);
+			if (dialog?.visible && dialog !== returning) {
+				// A new dialog opened before the previous close reached the
+				// list. Only now is it safe to create its history entry.
+				addEntry(dialog);
+			} else {
+				dialog = returning.panel ? returning : null;
+				if (dialog) {
+					dialog.onList = true;
+					repeatCardScroll(scroll);
+				}
 			}
-		} else if (!dialog.onList) {
+			return;
+		}
+
+		if (dialog && !dialog.onList) {
 			event.stopImmediatePropagation();
 			dialog.onList = true;
+			// Back can cancel Forward before the panel has even started to show.
+			repeatCardScroll(scroll, dialog.visible ? dialog.panel : null);
 			$(dialog.panel).modal('hide');
 		}
 	});
+
+	// Bootstrap accepts show again while a closing panel's backdrop fades, then
+	// removes the wrong backdrop. Ignore the panel's own buttons until it is hidden.
+	window.addEventListener('click', function (event) {
+		if (event.ctrlKey || event.metaKey || event.shiftKey) {
+			return;
+		}
+		var trigger = event.target.closest?.('[data-modal-target], a[data-toggle="modal"]');
+		var target = trigger?.dataset.modalTarget ?? trigger?.getAttribute('href');
+		if (target && showing.has(document.getElementById(target.slice(1)))) {
+			event.preventDefault();
+			event.stopImmediatePropagation();
+		}
+	}, true);
 
 	// jQuery and Bootstrap load after this script. Cards render dynamically.
 	document.addEventListener('DOMContentLoaded', function () {
@@ -838,47 +1045,54 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 			if (!this.hasAttribute('data-detection-dialog') || !event.relatedTarget) {
 				return;
 			}
+			showing.add(this);
 			var opened = {
+				...here(),
+				dialogId: this.id,
 				panel: this,
-				index: history.state?._index,
 				trigger: event.relatedTarget,
-				url: location.href,
 				visible: true,
 				onList: false,
 				reopening: false
 			};
 			// Scope the pending traversal to the entry being dismissed. A
 			// route change can replace that entry without firing popstate.
-			if (pendingBack && (pendingBack.url !== opened.url || pendingBack.index !== opened.index ||
-				history.state?.detectionDialog !== pendingBack.panel.id)) {
+			if (pendingBack && (!sameList(pendingBack, opened) ||
+				history.state?.detectionDialog !== pendingBack.dialogId)) {
 				pendingBack = null;
 			}
 			dialog = opened;
+			cardScroll = null;
+			closeWhenReplaced(opened);
 			if (!pendingBack && history.state?.detectionDialog !== this.id) {
-				history.pushState({ ...history.state, detectionDialog: this.id }, '');
+				addEntry(opened);
 			}
 
 			// Bootstrap ignores hide during the opening transition. Bind to
 			// the panel so cleanup also runs after it leaves the document.
 			$(this).one('shown.bs.modal', function () {
 				opened.reopening = false;
-				if (dialog !== opened || opened.onList) {
+				if (dialog !== opened || opened.onList || !hasSamePanel(opened)) {
 					$(this).modal('hide');
 				}
 			});
 
 			$(this).one('hidden.bs.modal', function () {
-				if (IsPlayerActive() && this.contains(wavesurfer.container)) {
-					DestroyActivePlayer();
-				}
+				showing.delete(this);
+				destroyPlayerIn(this);
 				if (dialog !== opened) {
+					// Bootstrap has just unlocked page scrolling, even if another
+					// detection dialog opened while this one was closing.
+					if (dialog?.visible) {
+						document.body.classList.add('modal-open');
+					}
 					return;
 				}
 				opened.visible = false;
 				if (opened.trigger.isConnected) {
 					opened.trigger.focus({ preventScroll: true });
 				}
-				if (!pendingBack && history.state?.detectionDialog === this.id) {
+				if (!pendingBack && history.state?.detectionDialog === opened.dialogId) {
 					// Forward during the closing transition reopens the dialog.
 					if (opened.reopening) {
 						reopen(opened);
@@ -889,6 +1103,11 @@ function CardSpectrogram(cardId, audioUrl, startFraction) {
 				}
 			});
 		});
+
+		// A reload, or a return from another site, can start on a dialog's entry.
+		if (position.dialogId) {
+			returnToList();
+		}
 	});
 })();
 
