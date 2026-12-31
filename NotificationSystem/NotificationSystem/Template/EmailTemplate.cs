@@ -220,10 +220,19 @@ namespace NotificationSystem.Template
             ";
         }
 
+        // Queue timestamps with an explicit offset deserialize as local time.
         private static string GetPacificTimestring(DateTime? timestamp)
         {
+            if (!timestamp.HasValue)
+            {
+                return "unknown time";
+            }
+
+            var time = timestamp.Value;
             var pacificTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time");
-            return timestamp != null ? (TimeZoneInfo.ConvertTimeFromUtc(timestamp.Value, pacificTimeZone).ToShortDateString() + " " + TimeZoneInfo.ConvertTimeFromUtc(timestamp.Value, pacificTimeZone).ToLongTimeString()) : "unknown time";
+            var pacific = TimeZoneInfo.ConvertTimeFromUtc(
+                time.Kind == DateTimeKind.Local ? time.ToUniversalTime() : time, pacificTimeZone);
+            return pacific.ToShortDateString() + " " + pacific.ToLongTimeString();
         }
     }
 }
