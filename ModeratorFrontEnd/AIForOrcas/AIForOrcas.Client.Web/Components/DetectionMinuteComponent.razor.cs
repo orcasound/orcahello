@@ -581,6 +581,7 @@ public partial class DetectionMinuteComponent
             {
                 start = annotation.StartTime,
                 end = annotation.EndTime,
+                timeScale = DetectionMinute.AnnotationTimeScale(detection.ModelId),
                 // Outline only (border in ai-for-orcas.css): a fill all but vanished on a small spectrogram
                 color = "rgba(0, 0, 0, 0)",
                 borderColor = RegionColorFor(detection.AIModel),
