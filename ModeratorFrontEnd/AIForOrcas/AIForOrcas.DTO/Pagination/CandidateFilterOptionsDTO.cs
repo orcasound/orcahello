@@ -45,6 +45,6 @@ namespace AIForOrcas.DTO
         /// <summary>
         /// The filter values formatted as a URL query string.
         /// </summary>
-        public string QueryString { get => $"sortBy={SortBy}&sortOrder={SortOrder}&timeframe={Timeframe}&location={Location}&hydrophoneId={HydrophoneId}&dateFrom={DateFrom}&dateTo={DateTo}"; }
+        public string QueryString { get => FormattableString.Invariant($"sortBy={SortBy}&sortOrder={SortOrder}&timeframe={Timeframe}&location={Location}&hydrophoneId={HydrophoneId}&dateFrom={DateFrom:yyyy-MM-ddTHH:mm:ss.fffffff}&dateTo={DateTo:yyyy-MM-ddTHH:mm:ss.fffffff}"); }
     }
 }
