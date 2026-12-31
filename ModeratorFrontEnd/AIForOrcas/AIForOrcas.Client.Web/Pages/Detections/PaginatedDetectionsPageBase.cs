@@ -42,6 +42,8 @@ namespace AIForOrcas.Client.Web.Pages.Detections
         protected PaginationResultsDTO pagination = new PaginationResultsDTO();
 
         protected string loadStatus = null;
+        protected long LoadVersion { get; private set; }
+        protected bool IsDisposed { get; private set; }
 
         // Set after a submit; consumed once the re-rendered list is in the DOM.
         protected string _scrollToDetectionId;
@@ -55,28 +57,43 @@ namespace AIForOrcas.Client.Web.Pages.Detections
             _userId = user.FindFirst("oid")?.Value;
         }
 
-        protected virtual async Task LoadDetections()
+        /// <summary>
+        /// Load the latest selection. A newer page or filter can supersede either fetch.
+        /// </summary>
+        /// <returns>True if this load supplied the current page state.</returns>
+        protected virtual async Task<bool> LoadDetections()
         {
+            if (IsDisposed)
+            {
+                return false;
+            }
+
+            var version = ++LoadVersion;
+            _scrollToDetectionId = null;
             loadStatus = "Loading records...";
             detections = null;
 
             var paginatedResponse = await FetchDetectionsAsync(paginationOptions, filterOptions);
 
+            if (version != LoadVersion)
+            {
+                return false;
+            }
+
+            // The requested page may have disappeared. Fetch the last page before publishing counts.
+            if (paginatedResponse.TotalAmountPages > 0 && paginationOptions.Page > paginatedResponse.TotalAmountPages)
+            {
+                paginationOptions.Page = paginatedResponse.TotalAmountPages;
+                paginatedResponse = await FetchDetectionsAsync(paginationOptions, filterOptions);
+                if (version != LoadVersion)
+                {
+                    return false;
+                }
+            }
+
             pagination.TotalNumberOfRecords = paginatedResponse.TotalNumberRecords;
             pagination.TotalNumberOfMinutes = paginatedResponse.TotalNumberMinutes;
             pagination.TotalNumberOfPages = paginatedResponse.TotalAmountPages;
-
-            // The page we requested may no longer exist.
-            // Clamp to the actual last valid page. re-fetch to render real data
-            if (pagination.TotalNumberOfPages > 0 && paginationOptions.Page > pagination.TotalNumberOfPages)
-            {
-                paginationOptions.Page = pagination.TotalNumberOfPages;
-                paginatedResponse = await FetchDetectionsAsync(paginationOptions, filterOptions);
-                pagination.TotalNumberOfRecords = paginatedResponse.TotalNumberRecords;
-                pagination.TotalNumberOfMinutes = paginatedResponse.TotalNumberMinutes;
-                pagination.TotalNumberOfPages = paginatedResponse.TotalAmountPages;
-            }
-
             pagination.CurrentPage = paginationOptions.Page;
 
             if (paginatedResponse.Response == null)
@@ -95,6 +112,7 @@ namespace AIForOrcas.Client.Web.Pages.Detections
             }
 
             detectionMinutes = DetectionMinute.CreateDetectionMinutes(detections);
+            return true;
         }
 
         protected virtual void SetEmptyLoadStatus(PaginatedResponseDTO<List<Detection>> paginatedResponse)
@@ -104,21 +122,24 @@ namespace AIForOrcas.Client.Web.Pages.Detections
 
         protected abstract Task<PaginatedResponseDTO<List<Detection>>> FetchDetectionsAsync(PaginationOptionsDTO paginationOptions, TFilter filterOptions);
 
-        protected virtual async Task ActOnSelectPageCallback(PaginationOptionsDTO returnedPaginationOptions)
+        protected virtual Task ActOnSelectPageCallback(PaginationOptionsDTO returnedPaginationOptions)
         {
             paginationOptions = returnedPaginationOptions;
-            await LoadDetections();
-            await JSRuntime.InvokeVoidAsync("DestroyActivePlayer");
-            StateHasChanged();
+            return LoadSelectionAsync();
         }
 
-        protected virtual async Task ActOnApplyFilterCallback(TFilter returnedFilterOptions)
+        protected virtual Task ActOnApplyFilterCallback(TFilter returnedFilterOptions)
         {
             filterOptions = returnedFilterOptions;
             paginationOptions.Page = 1;
-            await LoadDetections();
-            await JSRuntime.InvokeVoidAsync("DestroyActivePlayer");
-            StateHasChanged();
+            return LoadSelectionAsync();
+        }
+
+        // Stop the previous player at selection time, even if a submit supersedes this load.
+        // Start both operations before yielding. The EventCallback renders when they finish.
+        private Task LoadSelectionAsync()
+        {
+            return Task.WhenAll(LoadDetections(), JSRuntime.InvokeVoidAsync("DestroyActivePlayer").AsTask());
         }
 
         protected virtual async Task ActOnSubmitCallback(DetectionUpdate request)
@@ -145,6 +166,9 @@ namespace AIForOrcas.Client.Web.Pages.Detections
 
         public void Dispose()
         {
+            IsDisposed = true;
+            ++LoadVersion;
+            _scrollToDetectionId = null;
             JSRuntime.InvokeVoidAsync("DestroyActivePlayer");
         }
     }
