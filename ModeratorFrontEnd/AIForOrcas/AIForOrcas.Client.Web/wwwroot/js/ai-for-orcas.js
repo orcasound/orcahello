@@ -573,8 +573,11 @@ function DrawRegionShades(detectionId, audioUrl, regionsJson) {
 				strip.style.position = 'absolute';
 				strip.style.top = '0';
 				strip.style.height = '100%';
-				strip.style.left = (region.start / duration * 100) + '%';
-				strip.style.width = ((region.end - region.start) / duration * 100) + '%';
+				// Set only for the legacy inference writer's models, whose offsets are
+				// not relative to the clip (see DetectionMinute.AnnotationTimeScale).
+				var timeScale = region.timeScale || duration;
+				strip.style.left = (region.start / timeScale * 100) + '%';
+				strip.style.width = ((region.end - region.start) / timeScale * 100) + '%';
 				strip.style.backgroundColor = region.color;
 				if (region.borderColor) {
 					// Custom property because the border in ai-for-orcas.css is

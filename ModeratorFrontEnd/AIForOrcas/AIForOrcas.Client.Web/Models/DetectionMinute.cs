@@ -218,6 +218,20 @@
                 .ToList()
             ?? new List<string>();
 
+        /// <summary>
+        /// Gets the time scale used to place a detection's annotations on the spectrogram.
+        /// </summary>
+        /// <param name="modelId">The raw model ID. The display name groups legacy and current models together.</param>
+        /// <returns>
+        /// 60 seconds for FastAI and AudioSet, or <see langword="null"/> to use the clip duration.
+        /// </returns>
+        /// <remarks>
+        /// The legacy writer spread predictions over the polling interval even on short clips.
+        /// This assumes the 60-second interval in the historical configurations.
+        /// </remarks>
+        public static decimal? AnnotationTimeScale(string modelId) =>
+            modelId is "FastAI" or "AudioSet" ? 60 : null;
+
         public static List<DetectionMinute> CreateDetectionMinutes(List<Detection> detections)
         {
             var detectionMinutes = new List<DetectionMinute>();
