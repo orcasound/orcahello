@@ -1,5 +1,4 @@
 import logging
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,9 +7,7 @@ from urllib.error import HTTPError, URLError
 import ffmpeg
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-
-import LiveInferenceOrchestrator as orchestrator
+import orcahello_inference.LiveInferenceOrchestrator as orchestrator
 
 
 def test_normalize_hls_timestamp():

@@ -5,7 +5,7 @@ This module provides a fastai-free implementation of the OrcaHello SRKW detectio
 It uses pure PyTorch and torchaudio for audio processing and model inference.
 
 Usage:
-    from model import OrcaHelloSRKWDetectorV1
+    from orcahello_inference.model import OrcaHelloSRKWDetectorV1
 
     model = OrcaHelloSRKWDetectorV1.from_pretrained("orcasound/orcahello-srkw-detector-v1")
     result = model.detect_srkw_from_file("path/to/audio.wav")

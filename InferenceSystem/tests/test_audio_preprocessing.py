@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from model.audio_frontend import (
+from orcahello_inference.model.audio_frontend import (
     audio_segment_generator,
     featurize_waveform,
     load_processed_waveform,
@@ -193,7 +193,7 @@ class TestSpectrogramVisualizer:
         import shutil
         import tempfile
 
-        from spectrogram_visualizer import write_spectrogram
+        from orcahello_inference.spectrogram_visualizer import write_spectrogram
 
         # Work in a temp dir so the PNG lands there.
         with tempfile.TemporaryDirectory() as tmpdir:

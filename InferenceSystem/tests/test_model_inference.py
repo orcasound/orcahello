@@ -6,19 +6,13 @@ Test structure:
 - TestParityChecks: Compare model outputs against pre-committed FastAI references
 """
 
-import sys
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 
-import model.inference as inference_module
-from model.inference import OrcaHelloSRKWDetectorV1
-
-# Add src to path (for when tests are run directly)
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+import orcahello_inference.model.inference as inference_module
+from orcahello_inference.model.inference import OrcaHelloSRKWDetectorV1
 
 
 class TestOrcaHelloSRKWDetectorUnit:

@@ -42,20 +42,20 @@ This model detects the presence of Southern Resident Killer Whale (SRKW) calls i
 
 ## Usage
 
-Follow setup instructions in the code linked above. Then use module `src` as follows below:
+Follow setup instructions in the code linked above. Then run the examples below from the `InferenceSystem/` directory, replacing `audio.wav` with the path to your recording.
 
 ### Quick Start: Detection in audio file
 
 Internally handles audio pre-processing into segments and batched inference.
 
 ```python
-from src.model_v1 import OrcaHelloSRKWDetectorV1
+from orcahello_inference.model import OrcaHelloSRKWDetectorV1
 
 model = OrcaHelloSRKWDetectorV1.from_pretrained("orcasound/orcahello-srkw-detector-v1")
 result = model.detect_srkw_from_file("audio.wav")
 
 print(f"Orca detected: {result.global_prediction}")
-print(f"Confidence: {result.global_confidence:.1f}%")
+print(f"Confidence: {result.global_confidence:.1%}")
 print(f"Segment predictions: {result.segment_predictions}")
 ```
 
@@ -64,18 +64,19 @@ print(f"Segment predictions: {result.segment_predictions}")
 For fine-grained control over audio preprocessing and per-segment predictions.
 
 ```python
-from src.model_v1 import OrcaHelloSRKWDetectorV1, DetectorInferenceConfig
-from src.model_v1.audio_frontend import AudioPreprocessor
+from orcahello_inference.model import OrcaHelloSRKWDetectorV1, DetectorInferenceConfig
+from orcahello_inference.model.audio_frontend import AudioPreprocessor
 
 # Load configuration
-config = DetectorInferenceConfig.from_yaml("config.yaml")
+config = DetectorInferenceConfig.from_yaml("model/config.yaml")
 model = OrcaHelloSRKWDetectorV1.from_pretrained("orcasound/orcahello-srkw-detector-v1")
 
 # Process segments manually
 preprocessor = AudioPreprocessor(config)
+parameter = next(model.parameters())
 for mel_spec, start_s, duration_s in preprocessor.process_segments("audio.wav"):
-    X = mel_spec.unsqueeze(0).to(model.device)
-    confidence = model.predict_call(X)
+    X = mel_spec.unsqueeze(0).to(device=parameter.device, dtype=parameter.dtype)
+    confidence = model.predict_call(X).item()
     print(f"Segment at {start_s:.1f}s: confidence={confidence:.3f}")
 ```
 

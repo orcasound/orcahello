@@ -43,10 +43,10 @@ import soundfile as sf
 import torch
 from librosa import get_duration
 
-# Add src directory to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+# Add the InferenceSystem root so scripts also run without an installed package.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from model.audio_frontend import audio_segment_generator, prepare_waveform
+from orcahello_inference.model.audio_frontend import audio_segment_generator, prepare_waveform
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.join(SCRIPT_DIR, '..')

@@ -11,9 +11,9 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).parent
 ROOT_DIR = SCRIPT_DIR.parent
-sys.path.insert(0, str(ROOT_DIR / "src"))
+sys.path.insert(0, str(ROOT_DIR))
 
-from model import OrcaHelloSRKWDetectorV1
+from orcahello_inference.model import OrcaHelloSRKWDetectorV1
 from huggingface_hub import HfApi, upload_file
 
 DEFAULT_REPO_ID = "orcasound/orcahello-srkw-detector-v1"
@@ -110,7 +110,7 @@ def main():
     if args.license_file and args.license_file.exists():
         print(f"  - LICENSE (RAIL license)")
     print(f"\nTo load the model:")
-    print(f"  from src.model.inference import OrcaHelloSRKWDetectorV1")
+    print(f"  from orcahello_inference.model.inference import OrcaHelloSRKWDetectorV1")
     print(f"  model = OrcaHelloSRKWDetectorV1.from_pretrained('{args.repo_id}')")
 
 if __name__ == "__main__":

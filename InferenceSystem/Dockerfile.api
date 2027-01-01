@@ -25,12 +25,12 @@ COPY pyproject.toml uv.lock ./
 
 ARG INSTALL_ONNXRUNTIME=false
 RUN if [ "$INSTALL_ONNXRUNTIME" = "true" ]; then \
-        uv sync --frozen --no-dev --group api --group api-onnx; \
+        uv sync --frozen --no-dev --no-install-project --group api --group api-onnx; \
     else \
-        uv sync --frozen --no-dev --group api; \
+        uv sync --frozen --no-dev --no-install-project --group api; \
     fi
 
-COPY src/ ./src/
+COPY orcahello_inference/ ./orcahello_inference/
 COPY model/config.yaml ./model/config.yaml
 
 RUN useradd --create-home --uid 10001 app \
@@ -38,7 +38,7 @@ RUN useradd --create-home --uid 10001 app \
     && chown -R app:app /app /home/app/.cache
 
 ENV PATH="/opt/venv/bin:$PATH" \
-    PYTHONPATH="/app/src" \
+    PYTHONPATH="/app" \
     HF_HOME="/home/app/.cache/huggingface"
 
 USER app
@@ -47,4 +47,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
     CMD curl --fail --silent http://127.0.0.1:8000/health || exit 1
 
-CMD ["uvicorn", "api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["uvicorn", "orcahello_inference.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

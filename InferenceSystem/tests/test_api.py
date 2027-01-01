@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import io
+import os
+import subprocess
 import sys
 import threading
 from types import ModuleType
@@ -13,22 +15,22 @@ import soundfile as sf
 import torch
 from fastapi.testclient import TestClient
 
-import api.app as api_module
-import model.prediction as prediction_module
-from api.engine import (
+import orcahello_inference.api.app as api_module
+import orcahello_inference.model.prediction as prediction_module
+from orcahello_inference.api.engine import (
     ONNXInferenceEngine,
     load_inference_config,
     load_inference_engine,
     load_onnx_engine,
 )
-from api.app import Settings, _run_bounded, create_app
-from api.guards import (
+from orcahello_inference.api.app import Settings, _run_bounded, create_app
+from orcahello_inference.api.guards import (
     InferenceBusy,
     RequestGuardMiddleware,
     SlidingWindowRateLimiter,
     client_ip_for_scope,
 )
-from api.schemas import AnalyzeResponse
+from orcahello_inference.api.schemas import AnalyzeResponse
 
 
 class FakeEngine:
@@ -721,3 +723,30 @@ def test_settings_discovers_backend_environment(monkeypatch):
 
     assert settings.model_backend == "onnx"
     assert settings.onnx_model_path == "models/detector.onnx"
+
+
+def test_audio_frontend_imports_from_project_with_its_own_src_package(tmp_path):
+    """Verify another project can use the installed frontend and keep its own src."""
+    consumer_src = tmp_path / "src"
+    consumer_src.mkdir()
+    (consumer_src / "__init__.py").touch()
+    (consumer_src / "build_dataset.py").write_text('OWNER = "consumer"\n')
+
+    # A fresh interpreter outside the checkout sees neither pytest's sys.path nor
+    # PYTHONPATH, so this passes only if orcahello_inference is really installed.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    code = (
+        "from src.build_dataset import OWNER\n"
+        "from orcahello_inference.model.audio_frontend import load_processed_waveform\n"
+        "assert OWNER == 'consumer'\n"
+        "assert callable(load_processed_waveform)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr

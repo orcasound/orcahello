@@ -19,7 +19,7 @@ import pytest
 pytestmark = pytest.mark.integration
 
 INFERENCE_DIR = Path(__file__).parent.parent
-ORCHESTRATOR = INFERENCE_DIR / "src" / "LiveInferenceOrchestrator.py"
+ORCHESTRATOR_MODULE = "orcahello_inference.LiveInferenceOrchestrator"
 ORCH_CONFIGS_DIR = INFERENCE_DIR / "tests" / "orch_configs"
 
 
@@ -31,7 +31,8 @@ def run_orchestrator(
     """Run the orchestrator and return (combined stdout+stderr output, return code)."""
     cmd = [
         sys.executable,
-        str(ORCHESTRATOR),
+        "-m",
+        ORCHESTRATOR_MODULE,
         "--orch_config",
         str(config_path),
     ]

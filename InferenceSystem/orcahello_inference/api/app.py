@@ -17,8 +17,8 @@ from fastapi import (
     UploadFile,
 )
 
-from api.engine import BaseInferenceEngine, load_inference_engine
-from api.guards import (
+from orcahello_inference.api.engine import BaseInferenceEngine, load_inference_engine
+from orcahello_inference.api.guards import (
     AudioTooLong,
     AudioTooShort,
     InferenceBusy,
@@ -32,13 +32,13 @@ from api.guards import (
     inspect_audio,
     run_in_thread_until_complete,
 )
-from api.schemas import (
+from orcahello_inference.api.schemas import (
     AnalyzeResponse,
     DetectionResponse,
     ErrorResponse,
     HealthResponse,
 )
-from model.types import DetectionResult
+from orcahello_inference.model.types import DetectionResult
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ class Settings:
 
 
 def _render_spectrogram_png(file_path: str) -> bytes:
-    from spectrogram_visualizer import write_spectrogram
+    from orcahello_inference.spectrogram_visualizer import write_spectrogram
 
     png_path = Path(write_spectrogram(file_path))
     try:
