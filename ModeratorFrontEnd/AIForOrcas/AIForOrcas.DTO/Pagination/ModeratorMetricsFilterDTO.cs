@@ -13,6 +13,6 @@
         /// <summary>
         /// Constructed queryString.
         /// </summary>
-        public override string QueryString => $"moderator={Moderator}&{base.QueryString}";
+        public override string QueryString => $"moderator={System.Uri.EscapeDataString(Moderator ?? string.Empty)}&{base.QueryString}";
     }
 }
