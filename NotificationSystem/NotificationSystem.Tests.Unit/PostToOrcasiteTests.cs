@@ -294,7 +294,13 @@ namespace NotificationSystem.Tests.Unit
             Assert.Single(handler.Posts);
         }
 
-        // Run with TZ=America/Los_Angeles to exercise both clock changes, and TZ=UTC as a control.
+        /// <summary>
+        /// Checks that prediction offsets advance zoned timestamps by elapsed seconds
+        /// across clock changes and leave timestamps without a zone unzoned.
+        /// </summary>
+        /// <param name="timestamp">The start of the recording, with or without an offset.</param>
+        /// <param name="seconds">The elapsed seconds to the prediction.</param>
+        /// <param name="expected">The expected UTC instant or unzoned clock reading.</param>
         [Theory]
         [InlineData("2026-11-01T08:59:59Z", 2.0, "2026-11-01T09:00:01Z")]
         [InlineData("2026-11-01T01:59:58.750-07:00", 2.5, "2026-11-01T09:00:01.250Z")]
