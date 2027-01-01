@@ -294,6 +294,34 @@ namespace NotificationSystem.Tests.Unit
             Assert.Single(handler.Posts);
         }
 
+        // Run with TZ=America/Los_Angeles to exercise both clock changes, and TZ=UTC as a control.
+        [Theory]
+        [InlineData("2026-11-01T08:59:59Z", 2.0, "2026-11-01T09:00:01Z")]
+        [InlineData("2026-11-01T01:59:58.750-07:00", 2.5, "2026-11-01T09:00:01.250Z")]
+        [InlineData("2026-11-01T07:59:59Z", 2.0, "2026-11-01T08:00:01Z")]
+        [InlineData("2026-03-08T09:59:59Z", 3602.0, "2026-03-08T11:00:01Z")]
+        [InlineData("2026-03-08T09:59:59Z", 2.0, "2026-03-08T10:00:01Z")]
+        [InlineData("2026-06-15T11:00:00.250-07:00", 2.25, "2026-06-15T18:00:02.500Z")]
+        [InlineData("2026-11-01T01:59:59", 2.0, "2026-11-01T02:00:01")]
+        public async Task PostToOrcasite_AddsElapsedPredictionSeconds(string timestamp, double seconds, string expected)
+        {
+            var handler = new CaptureHandler();
+            var function = CreateFunction(handler);
+            var document = JsonNode.Parse(OrcasiteTestHelper.GetSampleOrcaHelloDetections()[0].GetRawText())!;
+            document["timestamp"] = timestamp;
+            document["predictions"] = new JsonArray(new JsonObject
+            {
+                ["id"] = 0, ["startTime"] = seconds, ["duration"] = 1.0, ["confidence"] = 0.9
+            });
+
+            Assert.True(await function.ProcessDocumentsAsync(
+                new[] { Element(document) }, OrcasiteTestHelper.CreateTableClient()));
+
+            string posted = Assert.Single(handler.Posts)["timestamp"]!.GetValue<string>();
+            // Match the local offset at the expected instant. Unzoned input stays unzoned.
+            Assert.Equal(DateTime.Parse(expected, CultureInfo.InvariantCulture).ToString("o"), posted);
+        }
+
         // Distinct UTC timestamps within the same minute must use distinct Orcasite claims.
         [Fact]
         public async Task PostToOrcasite_PostsDistinctTimestampsWithinSameMinute()
