@@ -17,6 +17,27 @@ namespace NotificationSystem.Tests.Unit
         #region Subscriber Tests
 
         /// <summary>
+        /// The queue reader can produce local, UTC or unspecified dates for the same detection.
+        /// </summary>
+        [Theory]
+        [InlineData("2025-07-01T01:30:00+00:00")]
+        [InlineData("2025-06-30T18:30:00-07:00")]
+        [InlineData("2025-07-01T01:30:00Z")]
+        [InlineData("2025-07-01T01:30:00")]
+        public void GetSubscriberEmailBody_FormatsPacificTime(string timestamp)
+        {
+            var message = Newtonsoft.Json.JsonConvert.DeserializeObject<JObject>(
+                $$$"""{"timestamp":"{{{timestamp}}}","location":{"name":"Lab"}}""");
+            var pacific = new DateTime(2025, 6, 30, 18, 30, 0);
+            var expected = $"{pacific.ToShortDateString()} {pacific.ToLongTimeString()}";
+
+            string body = EmailTemplate.GetSubscriberEmailBody(message, "Southern Resident Killer Whale");
+
+            Assert.Contains($"around {expected} Pacific", body);
+            Assert.Contains($"Time Detected:</b> {expected}", body);
+        }
+
+        /// <summary>
         /// Tests that GetSubscriberEmailBody generates correct map URIs for various locations
         /// by verifying the generated HTML contains the expected image URLs.
         /// Uses OrcasiteHelper initialization to simulate production behavior.
