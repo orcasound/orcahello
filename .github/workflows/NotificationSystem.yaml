@@ -70,7 +70,10 @@ jobs:
           dotnet build --no-restore -c Release -r ${{ env.DOTNET_RUNTIME }} --self-contained
       - name: Unit Tests
         working-directory: NotificationSystem/NotificationSystem.Tests.Unit
-        run: dotnet test -c Release --no-build
+        # Run in separate processes so the clock-change cases also exercise a repeated hour.
+        run: |
+          TZ=UTC dotnet test -c Release --no-build
+          TZ=America/Los_Angeles dotnet test -c Release --no-build
       - name: Publish
         run: dotnet publish --no-restore -c Release -o './${{ env.PUBLISH_DIR }}'
       - name: Artifacts cache

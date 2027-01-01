@@ -455,8 +455,11 @@ namespace NotificationSystem.Models
             double? startTime = TryGetBestStartTime(machineDetection);
             if (startTime != null)
             {
-                // Adjust the timestamp by the start time of the best prediction.
-                dateTime = dateTime.Value.AddSeconds(startTime.Value);
+                // Prediction offsets are elapsed seconds, even when the local clock skips or repeats an hour.
+                var start = dateTime.Value;
+                dateTime = start.Kind == DateTimeKind.Local
+                    ? start.ToUniversalTime().AddSeconds(startTime.Value).ToLocalTime()
+                    : start.AddSeconds(startTime.Value);
             }
 
             timestampString = dateTime.Value.ToString("o"); // ISO 8601 format
