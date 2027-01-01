@@ -26,7 +26,7 @@
 
         public static string FormatDate(DateTime dateTime)
         {
-            return dateTime.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            return dateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
         }
     }
 }
