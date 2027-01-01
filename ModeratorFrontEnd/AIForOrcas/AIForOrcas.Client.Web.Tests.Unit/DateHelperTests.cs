@@ -6,7 +6,7 @@ namespace AIForOrcas.Client.Web.Tests.Unit;
 [TestClass]
 public class DateHelperTests
 {
-    /// <summary>Distinguish repeated wall times and check both sides of the spring transition.</summary>
+    /// <summary>Distinguish repeated wall times and check both sides of the spring and fall transitions.</summary>
     [DataTestMethod]
     [DataRow(11, 2, 8, 1, "PDT")]
     [DataRow(11, 2, 9, 1, "PST")]
